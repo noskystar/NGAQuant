@@ -485,3 +485,220 @@ __all__ = [
     "SentimentAggregator",
     "SentimentEngine",
 ]
+
+
+# ============================================================
+# main v3 兼容：股票级情感分析
+# ============================================================
+@dataclass
+class StockSentiment:
+    """股票级情感分析结果"""
+    name: str
+    code: str
+    market: str
+    bullish_posts: int = 0
+    bearish_posts: int = 0
+    neutral_posts: int = 0
+    total_mentions: int = 0
+    avg_sentiment_score: float = 0.0
+    key_quotes: List[str] = None
+
+    def __post_init__(self):
+        if self.key_quotes is None:
+            self.key_quotes = []
+
+    @property
+    def bullish_ratio(self) -> float:
+        total = self.bullish_posts + self.bearish_posts + self.neutral_posts
+        return self.bullish_posts / total if total > 0 else 0
+
+    @property
+    def bearish_ratio(self) -> float:
+        total = self.bullish_posts + self.bearish_posts + self.neutral_posts
+        return self.bearish_posts / total if total > 0 else 0
+
+
+class StockSentimentAnalyzer:
+    """股票级情感分析器"""
+
+    def __init__(self, extractor, llm_client=None):
+        self.extractor = extractor
+        self.llm_client = llm_client
+
+    def _get_context(self, text: str, stock_name: str, window: int = 50) -> str:
+        """提取股票名称周围的上下文（第一处提及）"""
+        idx = text.find(stock_name)
+        if idx == -1:
+            return text[:100]
+        start = max(0, idx - window)
+        end = min(len(text), idx + len(stock_name) + window)
+        return text[start:end].strip()
+
+    def _get_all_contexts(self, text: str, stock_name: str, window: int = 50) -> List[str]:
+        """提取股票名称所有出现位置的上下文"""
+        contexts = []
+        start = 0
+        while True:
+            idx = text.find(stock_name, start)
+            if idx == -1:
+                break
+            s = max(0, idx - window)
+            e = min(len(text), idx + len(stock_name) + window)
+            contexts.append(text[s:e].strip())
+            start = idx + len(stock_name)
+        return contexts
+
+    def _analyze_context(self, context: str) -> Dict:
+        """
+        对单段上下文做情感分析
+        返回: {"sentiment": "bullish|slightly_bullish|neutral|slightly_bearish|bearish", "score": float}
+        """
+        if not self.llm_client:
+            return self._keyword_sentiment(context)
+
+        try:
+            prompt = f"""分析以下股票相关文本的情感倾向。
+
+文本：{context}
+
+请判断情感倾向，只从以下选项中选择一项：
+- bullish（强烈看涨）
+- slightly_bullish（轻度看涨）
+- neutral（中性/无明显倾向）
+- slightly_bearish（轻度看跌）
+- bearish（强烈看跌）
+
+以JSON格式输出：
+{{"sentiment": "bullish", "score": 0.8}}
+
+score范围：-1.0（极度看跌）到+1.0（极度看涨）"""
+
+            response = self.llm_client.client.chat.completions.create(
+                model="MiniMax-M2.7",
+                messages=[
+                    {"role": "system", "content": "你是股票情感分析专家。只输出JSON。"},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.3,
+                max_tokens=100
+            )
+            content = response.choices[0].message.content.strip()
+            import json, re
+            content = re.sub(r'<[^>]+>', '', content)
+            content = re.sub(r'^```json\s*', '', content, flags=re.MULTILINE)
+            content = re.sub(r'^```\s*', '', content, flags=re.MULTILINE)
+            brace_start = content.find('{')
+            brace_end = content.rfind('}')
+            if brace_start >= 0 and brace_end > brace_start:
+                content = content[brace_start:brace_end+1]
+            result = json.loads(content)
+            return {
+                "sentiment": result.get("sentiment", "neutral"),
+                "score": result.get("score", 0.0)
+            }
+        except Exception as e:
+            print(f"[情感分析失败] {e}")
+            return self._keyword_sentiment(context)
+
+    def _keyword_sentiment(self, context: str) -> Dict:
+        """关键词情感分析（无LLM降级方案）"""
+        bullish_words = ['涨', '涨停', '利好', '买入', '抄底', '看好', '爆发', '强势', '反弹', '突破', '新高']
+        bearish_words = ['跌', '跌停', '利空', '卖出', '出货', '跑路', '崩盘', '弱势', '跌破', '新低', '套牢']
+
+        context_lower = context.lower()
+        bull_count = sum(1 for w in bullish_words if w in context_lower)
+        bear_count = sum(1 for w in bearish_words if w in context_lower)
+
+        if bull_count > bear_count:
+            sentiment = "bullish" if bull_count - bear_count >= 2 else "slightly_bullish"
+            score = min(0.9, 0.3 + (bull_count - bear_count) * 0.2)
+        elif bear_count > bull_count:
+            sentiment = "bearish" if bear_count - bull_count >= 2 else "slightly_bearish"
+            score = max(-0.9, -0.3 - (bear_count - bull_count) * 0.2)
+        else:
+            sentiment = "neutral"
+            score = 0.0
+
+        return {"sentiment": sentiment, "score": score}
+
+    def analyze(self, posts: List[str]) -> List[StockSentiment]:
+        """
+        分析帖子列表中每只股票的情感倾向
+        """
+        if not posts:
+            return []
+
+        from collections import defaultdict
+
+        stock_sentiments = defaultdict(list)
+        stock_info_map = {}
+
+        for post in posts:
+            stocks = self.extractor.extract(post)
+            for stock in stocks:
+                contexts = self._get_all_contexts(post, stock.name, window=50)
+                for context in contexts:
+                    sentiment = self._analyze_context(context)
+                    stock_sentiments[stock.code].append({
+                        "sentiment": sentiment["sentiment"],
+                        "score": sentiment["score"],
+                        "context": context,
+                    })
+                if stock.code not in stock_info_map:
+                    stock_info_map[stock.code] = stock
+
+        results = []
+        for code, sentiments in stock_sentiments.items():
+            agg = self._aggregate(code, sentiments)
+            stock = stock_info_map.get(code)
+            if stock:
+                agg.name = stock.name
+                agg.code = stock.code
+                agg.market = stock.market
+            results.append(agg)
+
+        results.sort(key=lambda x: x.total_mentions, reverse=True)
+        return results
+
+    def _aggregate(self, code: str, sentiments: List[Dict]) -> StockSentiment:
+        """汇总单只股票的所有情感分析结果"""
+        bullish = bearish = neutral = 0
+        total_score = 0.0
+        key_quotes = []
+
+        seen_contexts = set()
+        for s in sentiments:
+            ctx_key = s["context"][:30]
+            if ctx_key in seen_contexts:
+                continue
+            seen_contexts.add(ctx_key)
+
+            sentiment = s["sentiment"]
+            if sentiment in ("bullish", "slightly_bullish"):
+                bullish += 1
+            elif sentiment in ("bearish", "slightly_bearish"):
+                bearish += 1
+            else:
+                neutral += 1
+
+            total_score += s["score"]
+
+            if len(key_quotes) < 3:
+                quote = s["context"].replace("\n", " ")
+                if quote not in key_quotes:
+                    key_quotes.append(quote)
+
+        total = bullish + bearish + neutral
+        avg_score = total_score / total if total > 0 else 0.0
+
+        return StockSentiment(
+            name="",
+            code=code,
+            market="",
+            bullish_posts=bullish,
+            bearish_posts=bearish,
+            neutral_posts=neutral,
+            total_mentions=total,
+            avg_sentiment_score=avg_score,
+            key_quotes=key_quotes,
+        )

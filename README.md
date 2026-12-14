@@ -111,6 +111,17 @@ python cli.py analyze --hours 168 --max-threads 50 --list-pages 2
 
 没有 Cookie 时，页面会加载**内置示例报告**供预览；配置 Cookie 后可实时抓取，或读取本地最新快照。
 
+## 入口（v2 / v3 共存）
+
+合并最新 `main` 后保留两套入口，互不影响：
+
+| 入口 | 用途 |
+| --- | --- |
+| `python cli.py` / `streamlit run web/app.py` | **v2 主链**：stid=47206901 新板块、情绪指数、个股共识、信号、快照 |
+| `python cli_v3.py` / `streamlit run web/app_v3.py` | main 原有 v3 入口：推荐引擎、价格/历史/信号模块、两栏 UI |
+
+v2 新增的 `src/crawler`、`src/analyzer/{lexicon,stock_catalog,aggregator,signals}`、`src/store`、`src/pipeline.py`、`src/report` 与 main 的 `src/{prices,recommender,history,signals}` 并存。
+
 ## CLI 命令
 
 | 命令 | 作用 |
