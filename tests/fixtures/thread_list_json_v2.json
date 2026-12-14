@@ -1,0 +1,27 @@
+{
+  "data": {
+    "__T": [
+      {
+        "tid": 48086604,
+        "fid": 510567,
+        "subject": "老美下一个十年的票好像已经看的很清楚了，那我们呢",
+        "author": "技术美式",
+        "authorid": 67250243,
+        "replies": 24,
+        "lastpost": 1796989565
+      },
+      {
+        "tid": 47206901,
+        "fid": 510567,
+        "subject": "[股市]技术分析",
+        "author": "zeg",
+        "authorid": 58,
+        "replies": 0,
+        "lastpost": 1796900000
+      }
+    ],
+    "__T__ROWS": 2,
+    "__T__ROWS_PAGE": 20
+  },
+  "time": 1796989565
+}

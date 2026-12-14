@@ -1,282 +1,246 @@
-# NGAQuant - NGA大时代股票情绪分析器
+# NGAQuant v2 · NGA 散户情绪与个股共识雷达
 
-> 基于 NGA 大时代板块帖子情绪的智能股票分析工具
+> 把 NGA 股票板块的帖子，变成一张可复盘、可对比、带证据的「散户情绪 + 个股共识」仪表盘。
+> 大时代原板块已关闭，本项目默认跟踪新板块：<https://bbs.nga.cn/thread.php?stid=47206901>
 
-[![Python](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Docker](https://img.shields.io/badge/Docker-Supported-blue)](Dockerfile)
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
+![Tests](https://img.shields.io/badge/tests-pytest-green)
+![License](https://img.shields.io/badge/License-MIT-green)
 
-## 🎯 项目概述
+## 这个工具回答什么问题
 
-NGAQuant 是一个监控 NGA 大时代板块帖子情绪的量化分析工具，通过分析散户情绪来辅助投资决策。
+1. **今天板块在聊什么？** 哪些股票被反复提及，谁在买、谁在骂。
+2. **散户情绪处在什么位置？** 0–100 的情绪指数、贪婪/恐惧标签、分歧度。
+3. **哪些标的形成了「共识」？** 提及量、独立作者数、多空比、净情绪、热度趋势。
+4. **有哪些值得警惕/关注的信号？** 共识看多、共识看空、多空分歧、拥挤交易、逆势共识、热度异动。
+5. **结论有多少证据？** 每条信号附提及帖数、置信度、理由、风险，以及可回溯的 `tid#楼层`。
 
-**核心理念：**
-- 散户情绪往往是反向指标（贪婪时卖出，恐惧时买入）
-- 通过 NLP + LLM 分析帖子情感倾向
-- 提取股票代码，生成买卖信号
+> 核心假设：**散户情绪是反向指标**。极度贪婪时警惕追高，极度恐惧时寻找错杀；但工具只呈现统计与证据，不替你做决定。
 
-## 🚀 快速开始
+## 功能一览
 
-### 方式一：本地运行
+| 模块 | 能力 |
+|---|---|
+| 爬虫 | `stid` 板块列表、主题帖楼层、JSON/HTML 双解析、登录校验、限速重试、增量抓取 |
+| 情感 | 默认离线财经词典（否定/程度/反问/黑话）；可选 LLM 增强，失败自动回退 |
+| 股票识别 | 5583 只 A 股全量目录 + 字典树最长匹配 + 拼音缩写 + 别名消歧 + 6 位代码 |
+| 聚合 | 个股提及/作者/多空/净情绪/热度/趋势、板块情绪指数、分歧度、热词 |
+| 信号 | 6 类可解释信号，带分数、置信度、理由、风险、证据 |
+| 存储 | SQLite 快照（历史对比）、帖子/提及/信号，支持增量 upsert |
+| 展示 | CLI 报告、Markdown/HTML 日报、Streamlit 仪表盘、CSV/JSON 导出 |
+| 推送 | 飞书机器人（可选） |
+
+## 快速开始
+
+### 1. 安装
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/noskystar/NGAQuant.git
+git clone <repo> NGAQuant
 cd NGAQuant
-
-# 2. 安装依赖
-pip install -r requirements.txt
-
-# 3. 配置环境变量
-cp config.example.yaml config.yaml
-# 编辑 config.yaml，填入你的 MiniMax API Key
-
-# 4. 运行分析
-python cli.py analyze --tid 12345678
+python -m venv venv
+./venv/bin/pip install -r requirements.txt
+cp config.example.yaml config.yaml   # 可选
 ```
 
-### 方式二：Docker 部署
+先看效果（不需要 Cookie）：
 
 ```bash
-# 使用 Docker Compose
-docker-compose up -d
-
-# 查看日志
-docker-compose logs -f
+python cli.py demo
+# 控制台打印示例分析 + 在 output/ 生成 Markdown 与 HTML 日报
 ```
 
-### 方式三：Web 界面（推荐）
+### 2. 配置 NGA Cookie（必做）
+
+NGA 已禁止游客访问（`403 / ERROR:15`），必须使用登录 Cookie：
 
 ```bash
-streamlit run web/app.py
+python cli.py auth --cookie 'ngaPassportUid=...; ngaPassportCid=...'
 ```
 
-访问 http://localhost:8501
-
-## 📊 核心功能
-
-### 1. 数据采集 ✅
-- [x] NGA 爬虫模块
-- [x] HTML 解析
-- [x] 增量更新机制
-- [x] 错误重试
-
-### 2. 分析处理 ✅
-- [x] 情感分析（MiniMax LLM）
-- [x] 股票代码提取（115只+股票字典）
-- [x] 情绪指数计算
-- [x] 热度统计
-
-### 3. 用户界面 ✅
-- [x] CLI 命令行工具
-- [x] Web 仪表盘（Streamlit）
-- [x] 情绪可视化（Plotly）
-- [x] 实时报告
-
-### 4. 数据存储 ✅
-- [x] SQLite 数据库
-- [x] SQLAlchemy ORM
-- [x] 历史查询
-- [x] 数据模型
-
-### 5. 通知推送 ✅
-- [x] 飞书机器人
-- [x] Markdown 报告
-- [x] 告警推送
-
-### 6. 持仓管理 ✅
-- [x] 持仓记录
-- [x] 盈亏计算
-- [x] 情绪结合建议
-
-### 7. 回测系统 ✅
-- [x] 策略回测
-- [x] 胜率统计
-- [x] 收益计算
-
-### 8. 开发工具 ✅
-- [x] 日志系统（Loguru）
-- [x] 单元测试（pytest）
-- [x] Docker 部署
-- [x] Makefile
-
-## 🏗️ 项目结构
-
-```
-NGAQuant/
-├── README.md                 # 项目文档
-├── requirements.txt          # 依赖
-├── config.example.yaml       # 配置模板
-├── Dockerfile               # Docker 镜像
-├── docker-compose.yml       # Docker Compose
-├── Makefile                 # 便捷命令
-├── cli.py                   # 命令行工具
-├── web/
-│   └── app.py              # Web 界面（Streamlit）
-├── src/
-│   ├── crawler/            # 爬虫模块
-│   │   ├── __init__.py
-│   │   └── nga_client.py   # NGA API/网页爬虫
-│   ├── analyzer/           # 分析模块
-│   │   ├── __init__.py
-│   │   ├── sentiment.py    # 情感分析（MiniMax）
-│   ├── database/           # 数据存储
-│   │   ├── __init__.py
-│   │   ├── models.py       # 数据模型
-│   │   └── db.py           # 数据库管理
-│   ├── notifier/           # 通知模块
-│   │   ├── __init__.py
-│   │   └── feishu.py       # 飞书推送
-│   ├── portfolio/          # 持仓管理
-│   │   ├── __init__.py
-│   │   └── manager.py      # 持仓管理器
-│   ├── monitor/            # 监控模块
-│   │   ├── __init__.py
-│   │   └── realtime.py     # 实时监控
-│   ├── backtest/           # 回测系统
-│   │   ├── __init__.py
-│   │   └── engine.py       # 回测引擎
-│   ├── config.py           # 配置管理
-│   └── utils/              # 工具模块
-│       ├── __init__.py
-│       └── logger.py       # 日志配置
-└── tests/                   # 测试
-    ├── test_crawler.py
-```
-
-## 🛠️ 技术栈
-
-| 组件 | 技术 |
-|------|------|
-| 爬虫 | Python + Requests + BeautifulSoup |
-| 情感分析 | MiniMax API (LLM) |
-| 股票数据 | 内置股票字典（A股/港股/美股/指数） |
-| 数据库 | SQLite + SQLAlchemy |
-| 后端 | Python CLI |
-| 前端 | Streamlit + Plotly |
-| 推送 | 飞书机器人 |
-| 部署 | Docker + Docker Compose |
-| 日志 | Loguru |
-| 测试 | pytest |
-
-## 📖 使用指南
-
-### 环境变量配置
+详细步骤见 [docs/COOKIE_SETUP.md](docs/COOKIE_SETUP.md)。也可以：
 
 ```bash
-# MiniMax API Key（必需）
-export MINIMAX_API_KEY="your_api_key_here"
-
-# 飞书 Webhook（可选）
-export FEISHU_WEBHOOK="https://open.feishu.cn/..."
+export NGA_COOKIE='ngaPassportUid=...; ngaPassportCid=...'
+# 或写入 data/nga_cookie.txt（权限 600，已 gitignore）
 ```
 
-### config.yaml 配置示例
-
-```yaml
-minimax:
-  api_key: "your_api_key_here"
-  base_url: "http://api.minimaxi.com/v1"
-  model: "MiniMax-M2.7"
-
-feishu:
-  webhook_url: "https://open.feishu.cn/..."
-
-nga:
-  cookie: ""
-  request_delay: 2
-  timeout: 30
-```
-
-### CLI 命令
+### 3. 一键分析
 
 ```bash
-# 分析指定帖子
-python cli.py analyze --tid 12345678 --max-pages 5
+# 默认板块 47206901，最近 72 小时，每帖从最后一页倒序翻到时间窗边界
+python cli.py analyze
 
-# 监控模式
-python cli.py monitor --tid 12345678 --interval 300
+# 首次回填一周
+python cli.py analyze --hours 168 --max-threads 50 --list-pages 2
 ```
 
-### Web 界面功能
+实测输出（2026-12-14，近 72 小时 / 30 个主题帖，自动倒序，节选）：
 
-- 📊 情绪指数仪表盘（0-100 指数，贪婪/恐惧/中性）
-- 📈 情感分布饼图（强烈看涨/轻度看涨/中性/轻度看跌/强烈看跌）
-- 📉 热门股票柱状图
-- 💡 投资建议（基于情绪反向指标）
-- 📚 原始帖子内容查看
-- ⚙️ 可视化配置面板
+```
+📊 板块 47206901 | 2026-12-14 11:28
+样本：2239 楼 / 30 主题 / 779 位作者    引擎：lexicon
+情绪指数：50.8/100 [中性]    看涨 15% / 看跌 14% / 中性 71%    分歧 0.55
 
-## 🛣️ 路线图
+🚦 信号
+动作  代码    名称      分数  置信  类型               理由
+关注  002771  真视通    79.3  0.62  consensus_bullish  5 帖提及，看多占比 60%，净情绪 +0.68
+观察  601899  紫金矿业  58.5  0.55  divergence         12 帖提及，多空各占 33%，净情绪 +0.02
 
-### Phase 1: MVP ✅ (已完成)
-- [x] 基础爬虫
-- [x] 情感分析
-- [x] CLI工具
-- [x] Web界面
-- [x] 数据存储
-- [x] 通知推送
-- [x] 持仓管理
-- [x] 回测系统
+🔥 个股榜（按综合分，Top 6）
+#  代码    名称      帖数  作者  多/空   情绪   热度  综合
+1  300024  机器人      30    24   1.2    +0.04    90   71.1
+2  000158  常山北明     3     3   ∞      +0.85    26   59.2
+3  000721  西安饮食     4     4   ∞      +0.72    32   58.8
+4  002771  真视通       5     5   ∞      +0.68    34   58.7
+5  002685  华东重机     4     4   ∞      +0.70    32   58.2
+6  002594  比亚迪       8     7   2.0    +0.26    47   55.0
+...
+⚠️ 仅为公开论坛文本统计，不构成投资建议。
+```
 
-### Phase 2: 增强 ✅ (已完成)
-- [x] 配置管理（YAML + 环境变量）
-- [x] 实时监控（情绪告警）
-- [x] 爬虫重试机制
-- [x] 股票字典扩展（115只+）
-- [x] 功能测试脚本
-- [x] Web 界面重构（Streamlit）
+> 实测环境：`stid=47206901`、近 72 小时、30 个主题帖，从最后一页倒序翻到时间窗边界（安全上限 15 页）；
+> 抓取 2239 楼、779 位作者，耗时约 8 分钟。最新楼层时间为 2026-12-14 11:26。
+> 已过滤 AI 复盘/列表帖/重复长文；信号默认要求 ≥5 帖，样本仍小，请结合证据判断。
 
-### Phase 3: 智能 (规划中)
-- [ ] 自动交易对接
-- [ ] 机器学习模型
-- [ ] 策略优化
-- [ ] 社区功能
+### 4. Web 仪表盘
 
-## 🌐 部署方案
-
-### 方案 1：Render（推荐）
-免费部署 Web 界面：
-1. 连接 GitHub 仓库
-2. 自动识别 Dockerfile
-3. 免费 HTTPS 域名
-
-### 方案 2：Railway
-免费部署：
-- 每月 500 小时免费额度
-- 自动 CI/CD
-- 简单配置
-
-### 方案 3：自托管
 ```bash
-streamlit run web/app.py --server.port 8501
+./venv/bin/streamlit run web/app.py
+# http://localhost:8501
 ```
 
-## ⚠️ 注意事项
+没有 Cookie 时，页面会加载**内置示例报告**供预览；配置 Cookie 后可实时抓取，或读取本地最新快照。
 
-**API Key 安全：**
-- 请勿将 `config.yaml` 或包含真实 Key 的文件提交到版本库
-- `.gitignore` 已忽略 `config.yaml`、`venv/` 等敏感文件
-- 建议使用环境变量方式配置 Key
+## 入口（v2 / v3 共存）
 
-## 📝 开发进度
+合并最新 `main` 后保留两套入口，互不影响：
 
-**当前状态：Phase 2 完成 ✅**
+| 入口 | 用途 |
+| --- | --- |
+| `python cli.py` / `streamlit run web/app.py` | **v2 主链**：stid=47206901 新板块、情绪指数、个股共识、信号、快照 |
+| `python cli_v3.py` / `streamlit run web/app_v3.py` | main 原有 v3 入口：推荐引擎、价格/历史/信号模块、两栏 UI |
 
-- 总代码量：约 4500 行
-- 模块数量：8 个核心模块
-- 测试覆盖：核心功能
-- 部署方式：Docker + 本地 + Streamlit
+v2 新增的 `src/crawler`、`src/analyzer/{lexicon,stock_catalog,aggregator,signals}`、`src/store`、`src/pipeline.py`、`src/report` 与 main 的 `src/{prices,recommender,history,signals}` 并存。
 
-## ⚠️ 免责声明
+## CLI 命令
 
-本工具仅供学习研究，不构成投资建议。
-股市有风险，投资需谨慎。
+| 命令 | 作用 |
+|---|---|
+| `python cli.py auth` | 校验/保存 Cookie，显示登录 uid |
+| `python cli.py board --pages 2` | 列出板块主题帖（tid/标题/作者/回复/时间） |
+| `python cli.py analyze` | 抓取 + 情感 + 个股 + 信号 + 存档 + 报告 |
+| `python cli.py report --print` | 用最新快照重新生成 Markdown/HTML |
+| `python cli.py signals` | 查看最新信号 |
+| `python cli.py history --days 30` | 情绪历史 |
+| `python cli.py export` | 导出个股/信号 CSV + 完整 JSON |
+| `python cli.py monitor --interval 1800` | 定时分析，配置飞书后自动推送 |
+| `python cli.py stats` | 数据库统计 |
+| `python cli.py demo` | 生成内置示例报告（无需 Cookie，可 `--save` 入库） |
+| `python cli.py web` | 提示启动 Web |
 
-## 🤝 贡献
+常用参数：
 
-欢迎提交 Issue 和 PR！
+```bash
+--stid 47206901        # 板块
+--tid 45969483         # 只分析单帖（兼容旧用法）
+--list-pages 1         # 板块列表页数
+--thread-pages 0       # 0=从最后一页倒序到时间窗（安全上限15页）；>0 为硬上限
+--max-threads 30       # 最多分析主题数
+--hours 72             # 时间窗口，0=不限
+--min-posts 2          # 个股最少提及帖数（默认 2，传 1 可看长尾）
+--use-llm              # 启用 LLM（需 MINIMAX_API_KEY）
+--no-save              # 不落库，只出结果
+```
 
-## 📝 License
+默认行为：板块按**最后回复时间**倒序取最新活跃主题；每个主题从**最后一页**往前翻，
+直到整页早于时间窗（默认 72h），最多翻 15 页。想更快可显式限制页数，例如 `--thread-pages 3`。
 
-MIT License
+## 指标口径
+
+| 指标 | 计算 | 解读 |
+|---|---|---|
+| 情绪分 | 词典命中加权（否定翻转、程度放大、反问抑制），tanh 压缩到 `[-1,1]` | >0 偏多，<0 偏空 |
+| 个股净情绪 | 帖子级加权平均，主楼权重 ×1.5 | 正负代表多空倾向 |
+| 热度 `heat` | 0.45·log(帖数) + 0.30·作者数 + 0.15·主题数 + 0.10·主楼数，归一化到 0–100 | 讨论广度，不代表涨跌 |
+| 综合分 `score` | 0.5×热度 + 0.5×情绪归一 | 排序用，不等于预期收益 |
+| 情绪指数 | 0.6×平均情绪 + 0.4×看涨占比，映射到 0–100 | <20 极度恐惧，>80 极度贪婪 |
+| 分歧度 | 帖子情绪分的标准差×2，截断到 1 | 越高越吵，共识越弱 |
+| 趋势 `trend` | 与上一快照热度差 / 100 | 正=讨论升温 |
+
+### 信号类型
+
+| 类型 | 触发 | 动作 |
+|---|---|---|
+| `consensus_bullish` | ≥N 帖（默认 5）、净情绪≥0.25、看多占比≥55% | 关注 |
+| `consensus_bearish` | ≥N 帖（默认 5）、净情绪≤-0.25、看空占比≥55% | 规避 |
+| `divergence` | ≥5 帖、多空双方都≥30% | 观察 |
+| `crowded` | 热度≥70 且板块情绪≥75 | 反向警惕 |
+| `contrarian` | 板块情绪≤25 且个股净情绪≥0.20 | 关注 |
+| `emerging` | 热度趋势≥0.25 且 ≥3 帖 | 关注 |
+
+每条信号都带 `confidence`（样本量 × 一致性 × 情绪强度）和风险提示。**样本 < 30 楼时结论仅供参考。**
+
+时间窗对主楼同样生效（避免几个月前的 OP 污染当日情绪）；个股榜默认只保留 ≥2 帖的标的，
+`--min-posts 1` 可查看长尾。NGA 的 JSON 接口在长内容时会被服务端截断，爬虫会自动回退完整 HTML。
+
+## 架构
+
+```
+thread.php?stid=47206901
+        │  ThreadInfo（tid/标题/作者/回复/最后回复）
+        ▼
+read.php?tid=...&page=N
+        │  PostData（pid/lou/author/content/time）
+        ▼
+SentimentEngine ──► SentimentScore（五档 + 连续分 + 置信度）
+StockCatalog   ──► 股票代码（全量目录/拼音/别名）
+        ▼
+BoardAggregator ──► BoardReport（summary + stocks + signals）
+        ▼
+Repository(SQLite) ──► CLI / Markdown/HTML / Streamlit / 飞书
+```
+
+更细的接口与公式见 [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md)。
+
+## 数据与隐私
+
+- 数据库：`data/ngaquant.db`（已 gitignore）
+- 日报：`output/report_{stid}_{时间}.md/.html`
+- Cookie：`data/nga_cookie.txt`，权限 `600`，日志/报告/异常均不会输出原文
+- 只抓取公开论坛内容，默认 2 秒/请求；请勿用于商业转载
+
+## 测试
+
+```bash
+./venv/bin/python -m pytest tests/ -q     # 190 个单元/集成测试
+./venv/bin/python test_functional.py      # 18 项离线功能自检（不含网络）
+```
+
+测试全部离线：爬虫用 JSON/HTML fixture，情感/股票/聚合/存储/报告均为纯函数或临时 SQLite。
+流水线测试用假爬虫跑通「抓取 → 情感 → 个股 → 信号 → 存储」全链路。
+
+## 常见问题
+
+**Q：为什么不直接匿名抓？**
+A：NGA 对所有未登录请求返回 `ERROR:15`，这是站点策略。工具只能携带登录 Cookie。
+
+**Q：Cookie 多久过期？**
+A：NGA 会轮换 `ngaPassportCid`，通常数小时到数天。`auth` 校验失败后重新复制即可。
+
+**Q：一定要配置 LLM 吗？**
+A：不需要。默认词典引擎完全离线；`--use-llm` 只是对长文做增强，失败自动回退。
+
+**Q：为什么有的股票没识别出来？**
+A：两字简称、退市股、非 A 股标的存在歧义会被保守丢弃；可在 `data/stock_aliases.json` 增加别名后重跑。
+
+**Q：能用来做实盘自动交易吗？**
+A：不能。它只做文本统计与证据整理，不构成投资建议，也不接券商接口。
+
+## 免责声明
+
+本工具仅用于学习研究，所有输出均为公开论坛文本的统计结果，**不构成任何投资建议**。
+股市有风险，投资需谨慎。请结合基本面、估值、仓位与自身风险承受能力独立决策。
+
+## License
+
+MIT

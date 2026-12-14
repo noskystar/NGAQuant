@@ -1,28 +1,47 @@
-.PHONY: help install test run docker-build docker-run clean
+.PHONY: help install auth board analyze report signals monitor web test docker-build docker-run clean
+
+STID ?= 47206901
+PY ?= ./venv/bin/python
 
 help:
-	@echo "NGAQuant Makefile"
+	@echo "NGAQuant v2"
 	@echo ""
-	@echo "Available targets:"
-	@echo "  install      - Install dependencies"
-	@echo "  test         - Run tests"
-	@echo "  run          - Run CLI"
-	@echo "  web          - Run Web UI"
-	@echo "  docker-build - Build Docker image"
-	@echo "  docker-run   - Run with Docker Compose"
-	@echo "  clean        - Clean generated files"
+	@echo "  make auth      - 校验 / 保存 NGA Cookie"
+	@echo "  make board     - 列出板块主题帖"
+	@echo "  make analyze   - 抓取 + 分析 + 生成报告"
+	@echo "  make report    - 用最新快照生成报告"
+	@echo "  make signals   - 查看最新信号"
+	@echo "  make monitor   - 定时监控"
+	@echo "  make web       - 启动 Web 仪表盘"
+	@echo "  make test      - 运行测试"
+	@echo "  make install   - 安装依赖"
 
 install:
 	pip install -r requirements.txt
 
-test:
-	pytest tests/ -v
+auth:
+	$(PY) cli.py auth
 
-run:
-	python cli.py analyze --tid $(tid)
+board:
+	$(PY) cli.py board --stid $(STID) --pages 2
+
+analyze:
+	$(PY) cli.py analyze --stid $(STID)
+
+report:
+	$(PY) cli.py report --stid $(STID) --print
+
+signals:
+	$(PY) cli.py signals --stid $(STID)
+
+monitor:
+	$(PY) cli.py monitor --stid $(STID) --interval 1800
 
 web:
-	streamlit run web/app.py
+	./venv/bin/streamlit run web/app.py
+
+test:
+	$(PY) -m pytest tests/ -q
 
 docker-build:
 	docker build -t ngaquant:latest .
@@ -31,6 +50,6 @@ docker-run:
 	docker-compose up -d
 
 clean:
-	rm -rf __pycache__ .pytest_cache logs/*.log output/*.json
+	rm -rf __pycache__ .pytest_cache output/*.md output/*.html
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
