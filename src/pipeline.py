@@ -7,6 +7,7 @@ CLI、Web、定时任务都调用这里，保证同一套口径：
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -60,11 +61,30 @@ def _noop_progress(stage: str, done: int, total: int, message: str = "") -> None
     return None
 
 
+def compute_thread_weights(
+    threads: Sequence[ThreadInfo],
+) -> Dict[str, Tuple[int, float]]:
+    """按主题回复数计算 ``tid -> (回复数, 权重)``。
+
+    权重 = ``1 + 0.5 * log1p(replies) / log1p(max_replies)``，范围 1.0~1.5。
+    楼层越高的主题，其发言在个股/板块情绪统计中权重越高，但不会无限放大。
+    """
+    max_replies = max((max(0, int(t.reply_count or 0)) for t in threads), default=0)
+    denom = math.log1p(max_replies) if max_replies > 0 else 0.0
+    result: Dict[str, Tuple[int, float]] = {}
+    for thread in threads:
+        replies = max(0, int(thread.reply_count or 0))
+        ratio = math.log1p(replies) / denom if denom > 0 else 0.0
+        result[str(thread.tid)] = (replies, round(1.0 + 0.5 * ratio, 4))
+    return result
+
+
 def build_analyses(
     posts: Sequence[PostData],
     engine: SentimentEngine,
     catalog: StockCatalog,
     progress: ProgressFn = _noop_progress,
+    thread_meta: Optional[Dict[str, Tuple[int, float]]] = None,
 ) -> List[PostAnalysis]:
     """逐帖做情感与股票识别（含 AI 复盘/列表帖/重复长文过滤）。"""
     analyses: List[PostAnalysis] = []
@@ -87,6 +107,7 @@ def build_analyses(
                 continue
             seen_fingerprints.add(fingerprint)
 
+        replies, thread_weight = (thread_meta or {}).get(str(post.tid), (0, 1.0))
         sentiment = engine.analyze(content)
         matches = catalog.match(content)
         if len(matches) > _MAX_STOCKS_PER_POST:
@@ -102,6 +123,8 @@ def build_analyses(
                 stocks=list(mentions.keys()),
                 stock_mentions=mentions,
                 stock_names=names,
+                thread_reply_count=replies,
+                thread_weight=thread_weight,
             )
         )
         if total >= 200 and (index % 50 == 0 or index == total):
@@ -138,7 +161,8 @@ def analyze_posts(
         )
     engine = SentimentEngine(use_llm=use_llm, llm=llm)
 
-    analyses = build_analyses(posts, engine, catalog, progress)
+    thread_meta = compute_thread_weights(threads)
+    analyses = build_analyses(posts, engine, catalog, progress, thread_meta=thread_meta)
     progress("aggregate", 0, 1, "聚合个股与板块情绪")
 
     repo = repo or (Repository() if options.save else None)

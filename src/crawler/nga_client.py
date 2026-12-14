@@ -22,6 +22,7 @@ NGA 对游客返回 ``403 + ERROR:15``，因此 Cookie 是硬性前提。Cookie 
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import time
@@ -994,6 +995,37 @@ class NGACrawler:
         posts.sort(key=lambda p: (p.timestamp or datetime.min, p.floor or 0, p.post_id))
         return posts
 
+    @staticmethod
+    def _rank_board_threads(
+        threads: Sequence[ThreadInfo], max_hours: int = 0
+    ) -> List[ThreadInfo]:
+        """板块选题排序：时效为主，楼层数（回复数）为辅。
+
+        同一时间窗内，回复数越高的主题优先级越高；但不会让一个很旧的
+        高楼主题压过刚更新的新帖。权重：0.75 * recency + 0.25 * log1p(replies)。
+        """
+        if not threads:
+            return []
+        now = datetime.now()
+        max_log = max(math.log1p(max(0, int(getattr(t, "reply_count", 0) or 0))) for t in threads)
+        max_log = max_log or 1.0
+
+        def priority(thread: ThreadInfo) -> tuple:
+            recency = 0.0
+            if thread.last_post_at is not None:
+                if max_hours and max_hours > 0:
+                    age_hours = max(0.0, (now - thread.last_post_at).total_seconds() / 3600.0)
+                    recency = max(0.0, 1.0 - age_hours / max_hours)
+                else:
+                    recency = 1.0
+            reply_score = math.log1p(max(0, int(getattr(thread, "reply_count", 0) or 0))) / max_log
+            return (
+                0.75 * recency + 0.25 * reply_score,
+                thread.last_post_at or datetime.min,
+            )
+
+        return sorted(threads, key=priority, reverse=True)
+
     def fetch_board(
         self,
         stid: Optional[str] = None,
@@ -1020,13 +1052,14 @@ class NGACrawler:
             if len(page_threads) == 0:
                 break
 
-        threads.sort(key=lambda t: t.last_post_at or datetime.min, reverse=True)
-
         if max_hours and max_hours > 0:
             cutoff = datetime.now() - timedelta(hours=max_hours)
             filtered = [t for t in threads if t.last_post_at is None or t.last_post_at >= cutoff]
             # 列表页没有时间时不要全部丢掉
             threads = filtered or threads
+
+        # 高楼层主题加权选题：75% 时效 + 25% 楼层热度
+        threads = self._rank_board_threads(threads, max_hours)
 
         if max_threads and max_threads > 0:
             threads = threads[:max_threads]

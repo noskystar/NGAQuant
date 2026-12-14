@@ -165,3 +165,55 @@ def test_duplicate_long_post_deduped():
     posts = [_post("dup1", "100", 8, text), _post("dup2", "101", 9, text)]
     analyses = build_analyses(posts, SentimentEngine(), StockCatalog.load())
     assert len(analyses) == 1
+
+
+def test_compute_thread_weights_scales_with_replies():
+    from src.contracts import ThreadInfo
+    from src.pipeline import compute_thread_weights
+
+    threads = [
+        ThreadInfo(tid="a", title="a", reply_count=0),
+        ThreadInfo(tid="b", title="b", reply_count=100),
+        ThreadInfo(tid="c", title="c", reply_count=10000),
+    ]
+    meta = compute_thread_weights(threads)
+    assert meta["a"][1] == 1.0
+    assert meta["c"][1] == 1.5
+    assert meta["a"][1] < meta["b"][1] < meta["c"][1]
+
+
+def test_build_analyses_sets_thread_metadata():
+    from src.analyzer.sentiment import SentimentEngine
+    from src.analyzer.stock_catalog import StockCatalog
+
+    posts = [_post("p1", "100", 0, "宁德时代 300750 涨停，加仓。")]
+    analyses = build_analyses(
+        posts,
+        SentimentEngine(),
+        StockCatalog.load(),
+        thread_meta={"100": (12345, 1.5)},
+    )
+    assert analyses[0].thread_reply_count == 12345
+    assert analyses[0].thread_weight == 1.5
+
+
+def test_aggregator_applies_thread_weight():
+    from src.analyzer.aggregator import BoardAggregator
+    from src.contracts import PostAnalysis, PostData, SentimentScore
+
+    def analysis(pid, score, weight):
+        return PostAnalysis(
+            post=PostData(post_id=pid, tid="100", floor=1, author="a", content="x"),
+            sentiment=SentimentScore(label="neutral", score=score, confidence=1.0),
+            stocks=["600519"],
+            stock_mentions={"600519": 1},
+            stock_names={"600519": "贵州茅台"},
+            thread_weight=weight,
+        )
+
+    # 低权重看空 -1.0，高权重看多 +1.0；加权后应为正
+    report = BoardAggregator(min_post_count=1).aggregate(
+        "47206901", [analysis("p1", -1.0, 1.0), analysis("p2", 1.0, 1.5)]
+    )
+    stock = next(s for s in report.stocks if s.code == "600519")
+    assert stock.sentiment > 0

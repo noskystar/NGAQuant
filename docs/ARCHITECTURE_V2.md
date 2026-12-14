@@ -113,10 +113,12 @@ def generate_signals(report: BoardReport, min_posts: int = 3, top_n: int = 15) -
 
 计算口径（写进 docstring）：
 
-- 帖子权重 `w = max(confidence, 0.1) * (1.5 if 主楼 else 1.0)`。
+- 主题权重 `thread_weight = 1 + 0.5*log1p(replies)/log1p(max_replies)`，范围 1.0–1.5。
+- 帖子权重 `w = max(confidence, 0.1) * thread_weight * (1.5 if 主楼 else 1.0)`。
 - 个股情绪 `sentiment = Σ(w_i * score_i) / Σw_i`。
 - 关注度 `heat = 100 * (0.45*log1p(post)/log1p(max_post) + 0.30*authors/max_authors
   + 0.15*threads/max_threads + 0.10*main_posts/max_main)`，分母为 0 时该项为 0。
+- 板块选题：时间窗过滤后按 `0.75*recency + 0.25*log1p(replies)归一` 排序，再取 `max_threads`。
 - 综合分 `score = 0.5*heat + 0.5*((sentiment+1)/2*100)`。
 - 趋势 `trend = clip((heat - previous_heat[code]) / 100, -1, 1)`。
 - 板块情绪指数 `emotion_index = 100 * (0.6*加权平均情绪归一 + 0.4*看涨占比归一)`，0..100。
@@ -136,7 +138,9 @@ def generate_signals(report: BoardReport, min_posts: int = 3, top_n: int = 15) -
 
 ### 3.5 存储 `src/store/`（lead 负责）
 
-表：`threads`、`posts`、`mentions`、`snapshots`、`stock_daily`、`signals`。
+表：`threads`、`posts`、`mentions`、`snapshots`、`snapshot_threads`、`stock_daily`、`signals`。
+`snapshot_threads` 记录每次快照实际覆盖的主题，`latest_report` 不再把历史累计主题当成当前列表；
+旧快照无关联时按该快照时间窗内的帖子反推。
 `Repository.save_report(report)` 一次事务写快照 + 个股 + 信号；`previous_heat(stid)` 供趋势计算。
 
 ### 3.6 CLI / Web / 报告（lead + Agent D）
@@ -189,17 +193,17 @@ read.php?tid=...&page=N&__output=11
 | 模块 | 文件 | 测试 |
 |---|---|---|
 | 契约 | `src/contracts.py` | 被下游测试覆盖 |
-| 爬虫 | `src/crawler/nga_client.py` | `tests/test_crawler.py`（31） |
+| 爬虫 | `src/crawler/nga_client.py` | `tests/test_crawler.py`（34） |
 | 情感 | `src/analyzer/lexicon.py`、`sentiment.py` | `test_lexicon.py`、`test_sentiment_engine.py`（49） |
 | 股票 | `src/analyzer/stock_catalog.py`、`stock_extractor.py` | 3 个测试文件（41） |
 | 聚合/信号 | `src/analyzer/aggregator.py`、`signals.py` | `test_aggregator.py`、`test_signals.py`（33） |
-| 存储 | `src/store/models.py`、`repository.py` | `test_repository.py`（9） |
-| 流水线 | `src/pipeline.py` | `test_pipeline.py`（8） |
+| 存储 | `src/store/models.py`、`repository.py` | `test_repository.py`（11） |
+| 流水线 | `src/pipeline.py` | `test_pipeline.py`（11） |
 | 报告 | `src/report/renderer.py` | `test_report.py`（7） |
 | Web | `web/app.py` | Streamlit `AppTest` 无头验证 |
 | CLI | `cli.py` + `src/demo.py` | `test_functional.py` 自检 |
 
-合计 190 个 pytest 用例 + 18 项自检；`python cli.py demo` 可在无 Cookie 情况下生成完整报告。
+合计 202 个 pytest 用例 + 18 项自检；`python cli.py demo` 可在无 Cookie 情况下生成完整报告。
 
 ## 7. 免责声明
 

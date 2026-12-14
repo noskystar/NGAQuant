@@ -30,6 +30,7 @@ from src.store.models import (
     PostRow,
     SignalRow,
     SnapshotRow,
+    SnapshotThreadRow,
     StockDailyRow,
     ThreadRow,
 )
@@ -246,6 +247,20 @@ class Repository:
             session.add(snapshot)
             session.flush()
 
+            # 记录本次快照实际覆盖的主题，避免 latest_report 把历史累计主题全带出来
+            thread_rows = []
+            seen_tids = set()
+            for rank, thread in enumerate(report.threads, 1):
+                tid = str(thread.tid)
+                if tid in seen_tids:
+                    continue
+                seen_tids.add(tid)
+                thread_rows.append(
+                    {"snapshot_id": snapshot.id, "tid": tid, "rank": rank}
+                )
+            if thread_rows:
+                session.bulk_insert_mappings(SnapshotThreadRow, thread_rows)
+
             stock_rows = [
                 {
                     "snapshot_id": snapshot.id,
@@ -334,7 +349,7 @@ class Repository:
                 .order_by(desc(SignalRow.score), desc(SignalRow.confidence))
                 .all()
             )
-            threads = self._threads(session, stid, limit=500)
+            threads = self._snapshot_threads(session, snapshot, stid)
 
         summary = MarketSummary(
             stid=stid,
@@ -495,6 +510,19 @@ class Repository:
             return self._threads(session, stid, limit)
 
     @staticmethod
+    def _thread_info(row: ThreadRow) -> ThreadInfo:
+        return ThreadInfo(
+            tid=row.tid,
+            title=row.title or "",
+            author=row.author or "",
+            author_uid=row.author_uid or "",
+            reply_count=row.reply_count or 0,
+            last_post_at=row.last_post_at,
+            stid=row.stid,
+            url=row.url or "",
+        )
+
+    @staticmethod
     def _threads(session, stid: str, limit: int = 100) -> List[ThreadInfo]:
         rows = (
             session.query(ThreadRow)
@@ -503,26 +531,48 @@ class Repository:
             .limit(limit)
             .all()
         )
-        return [
-            ThreadInfo(
-                tid=row.tid,
-                title=row.title or "",
-                author=row.author or "",
-                author_uid=row.author_uid or "",
-                reply_count=row.reply_count or 0,
-                last_post_at=row.last_post_at,
-                stid=row.stid,
-                url=row.url or "",
-            )
-            for row in rows
+        return [Repository._thread_info(row) for row in rows]
+
+    @staticmethod
+    def _snapshot_threads(session, snapshot, stid: str) -> List[ThreadInfo]:
+        """读取快照关联的主题；旧快照无关联时按时间窗内的帖子反推。"""
+        rows = (
+            session.query(ThreadRow)
+            .join(SnapshotThreadRow, SnapshotThreadRow.tid == ThreadRow.tid)
+            .filter(SnapshotThreadRow.snapshot_id == snapshot.id)
+            .order_by(SnapshotThreadRow.rank)
+            .all()
+        )
+        if rows:
+            return [Repository._thread_info(row) for row in rows]
+
+        meta = _loads(snapshot.meta_json, {})
+        hours = int(meta.get("max_hours") or 72)
+        generated = snapshot.generated_at or datetime.now()
+        cutoff = generated - timedelta(hours=hours)
+        tids = [
+            row[0]
+            for row in session.query(PostRow.tid)
+            .filter(PostRow.timestamp >= cutoff)
+            .distinct()
+            .all()
         ]
+        if tids:
+            rows = (
+                session.query(ThreadRow)
+                .filter(ThreadRow.tid.in_(tids))
+                .order_by(desc(ThreadRow.last_post_at))
+                .all()
+            )
+            return [Repository._thread_info(row) for row in rows]
+        return Repository._threads(session, stid, limit=50)
 
     def thread_posts(self, tid: str, limit: int = 100) -> List[PostData]:
         with self.Session() as session:
             rows = (
                 session.query(PostRow)
                 .filter(PostRow.tid == str(tid))
-                .order_by(PostRow.floor, PostRow.post_id)
+                .order_by(desc(PostRow.floor), desc(PostRow.post_id))
                 .limit(limit)
                 .all()
             )

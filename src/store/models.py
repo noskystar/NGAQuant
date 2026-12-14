@@ -103,6 +103,20 @@ class SnapshotRow(Base):
     meta_json = Column(Text, default="{}")
 
 
+class SnapshotThreadRow(Base):
+    """快照实际覆盖的主题列表（避免把历史累计主题当成当前帖子）。"""
+
+    __tablename__ = "snapshot_threads"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "tid", name="uq_snapshot_thread"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    snapshot_id = Column(Integer, nullable=False, index=True)
+    tid = Column(String(24), nullable=False, index=True)
+    rank = Column(Integer, default=0)
+
+
 class StockDailyRow(Base):
     __tablename__ = "stock_daily"
 

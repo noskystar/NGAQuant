@@ -2,7 +2,9 @@
 
 设计约定（与 ``docs/ARCHITECTURE_V2.md`` 第 3.4 节一致）：
 
-* 帖子权重 ``w = max(confidence, 0.1) * (1.5 if 主楼 else 1.0)``。
+* 帖子权重 ``w = max(confidence, 0.1) * thread_weight * (1.5 if 主楼 else 1.0)``。
+  ``thread_weight`` 由主题回复数决定（1.0~1.5，见 ``pipeline.compute_thread_weights``），
+  高楼层主题的发言在情绪统计中权重更高。
 * 个股情绪 ``sentiment = Σ(w_i * score_i) / Σw_i``。
 * ``sentiment_confidence = Σ(w_i * confidence_i) / Σw_i``。
 * 关注度
@@ -379,8 +381,11 @@ class BoardAggregator:
                 post_thread_ids.append(post.tid)
                 post_thread_id_set.add(post.tid)
 
-            # 帖子级（板块概览）权重不包含主楼加成。
-            post_weight = max(confidence, 0.1)
+            # 帖子级（板块概览）权重不包含主楼加成，但包含高楼层主题权重。
+            thread_weight = max(
+                0.5, min(2.0, float(getattr(analysis, "thread_weight", 1.0) or 1.0))
+            )
+            post_weight = max(confidence, 0.1) * thread_weight
             sentiment_weight_sum += post_weight
             sentiment_value_sum += post_weight * score
             post_scores.append(score)
@@ -429,7 +434,11 @@ class BoardAggregator:
                 else:
                     acc.neutral_posts += 1
 
-                weight = max(confidence, 0.1) * (1.5 if post.is_main_post else 1.0)
+                weight = (
+                    max(confidence, 0.1)
+                    * thread_weight
+                    * (1.5 if post.is_main_post else 1.0)
+                )
                 acc.sentiment_weight_sum += weight
                 acc.sentiment_value_sum += weight * score
                 acc.confidence_weight_sum += weight

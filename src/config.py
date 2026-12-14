@@ -64,7 +64,7 @@ class NGAConfig:
     timeout: int = 30
     list_pages: int = 1          # 板块列表默认翻页数
     thread_pages: int = 0        # 0=从最后一页倒序到时间窗（安全上限15页）
-    max_threads: int = 30        # 单轮最多分析主题帖数
+    max_threads: int = 40        # 单轮最多分析主题帖数（覆盖板块第一页）
     user_agent: str = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
@@ -168,7 +168,7 @@ class ConfigManager:
             timeout=int(raw.get("timeout", 30)),
             list_pages=int(raw.get("list_pages", 1)),
             thread_pages=int(raw.get("thread_pages", 0)),
-            max_threads=int(raw.get("max_threads", 30)),
+            max_threads=int(raw.get("max_threads", 40)),
             user_agent=raw.get("user_agent") or NGAConfig.user_agent,
         )
 
@@ -177,7 +177,7 @@ class ConfigManager:
         return MonitorConfig(
             default_interval=int(raw.get("default_interval", 1800)),
             emotion_change_threshold=float(raw.get("emotion_change_threshold", 0.15)),
-            max_threads=int(raw.get("max_threads", 30)),
+            max_threads=int(raw.get("max_threads", 40)),
         )
 
     def _init_analysis_config(self) -> AnalysisConfig:

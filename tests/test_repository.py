@@ -223,3 +223,19 @@ class TestRepository:
         assert repo.delete_snapshot(snapshot_id) is True
         assert repo.latest_report("47206901") is None
         assert repo.delete_snapshot(9999) is False
+
+
+def test_snapshot_threads_only_returns_current_run(repo):
+    repo.save_threads([_thread("999", hours_ago=2)])
+    repo.save_report(_report())
+    loaded = repo.latest_report("47206901")
+    assert [t.tid for t in loaded.threads] == ["100", "101"]
+
+
+def test_thread_posts_newest_first(repo):
+    repo.save_posts([_analysis("p1", score=0.2)])
+    older = _analysis("p2", score=0.3)
+    older.post.floor = 2
+    repo.save_posts([older])
+    posts = repo.thread_posts("100")
+    assert [p.post_id for p in posts] == ["p2", "p1"]

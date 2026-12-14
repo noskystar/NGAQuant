@@ -376,3 +376,43 @@ class TestLiveJsonSchema:
         cleaned = _strip_bbcode("Reply to Post by (2026-12-11 19:01) 正文内容还在")
         assert "Reply to Post" not in cleaned
         assert "正文内容还在" in cleaned
+
+
+class TestBoardRanking:
+    def test_high_replies_win_at_same_recency(self):
+        from src.contracts import ThreadInfo
+
+        now = datetime.now()
+        threads = [
+            ThreadInfo(tid="low", title="low", reply_count=1, last_post_at=now),
+            ThreadInfo(tid="mid", title="mid", reply_count=100, last_post_at=now),
+            ThreadInfo(tid="high", title="high", reply_count=10000, last_post_at=now),
+        ]
+        ranked = NGACrawler._rank_board_threads(threads, max_hours=72)
+        assert [t.tid for t in ranked] == ["high", "mid", "low"]
+
+    def test_recency_dominates_replies(self):
+        from src.contracts import ThreadInfo
+
+        now = datetime.now()
+        threads = [
+            ThreadInfo(tid="old_high", title="old", reply_count=100000,
+                       last_post_at=now - timedelta(hours=71)),
+            ThreadInfo(tid="new_low", title="new", reply_count=1,
+                       last_post_at=now - timedelta(minutes=5)),
+        ]
+        ranked = NGACrawler._rank_board_threads(threads, max_hours=72)
+        assert ranked[0].tid == "new_low"
+
+    def test_fetch_board_selects_high_reply_when_limited(self, crawler, monkeypatch):
+        from src.contracts import ThreadInfo
+
+        now = datetime.now()
+        threads = [
+            ThreadInfo(tid="1", title="low", reply_count=1, last_post_at=now),
+            ThreadInfo(tid="2", title="high", reply_count=5000, last_post_at=now),
+        ]
+        monkeypatch.setattr(crawler, "get_thread_list", lambda stid, page: threads if page == 1 else [])
+        monkeypatch.setattr(crawler, "get_full_thread", lambda tid, max_pages=3, max_hours=0: [])
+        fetched, _ = crawler.fetch_board("47206901", list_pages=1, max_threads=1, max_hours=72)
+        assert [t.tid for t in fetched] == ["2"]

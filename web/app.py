@@ -550,9 +550,13 @@ def _analyze_threads(crawler, threads: Sequence[ThreadInfo], cfg: dict, mods: di
     engine = mods["SentimentEngine"](use_llm=cfg["use_llm"])
     scores = engine.analyze_batch([post.content or "" for post in all_posts])
     catalog = mods["StockCatalog"].load()
+    from src.pipeline import compute_thread_weights
+
+    thread_meta = compute_thread_weights(threads)
     analyses: List[PostAnalysis] = []
     for post, score in zip(all_posts, scores):
         matches = catalog.match(post.content or "")
+        replies, thread_weight = thread_meta.get(str(post.tid), (0, 1.0))
         analyses.append(
             PostAnalysis(
                 post=post,
@@ -560,6 +564,8 @@ def _analyze_threads(crawler, threads: Sequence[ThreadInfo], cfg: dict, mods: di
                 stocks=list(dict.fromkeys(m.code for m in matches if getattr(m, "code", None))),
                 stock_mentions={m.code: int(getattr(m, "count", 1)) for m in matches},
                 stock_names={m.code: m.name for m in matches},
+                thread_reply_count=replies,
+                thread_weight=thread_weight,
             )
         )
     return posts_by_tid, analyses

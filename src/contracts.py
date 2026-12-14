@@ -131,6 +131,8 @@ class PostAnalysis:
     stocks: List[str] = field(default_factory=list)  # 去重后的股票代码
     stock_mentions: Dict[str, int] = field(default_factory=dict)  # code -> 别名出现次数
     stock_names: Dict[str, str] = field(default_factory=dict)     # code -> 规范名称
+    thread_reply_count: int = 0      # 所属主题的总回复数（楼数）
+    thread_weight: float = 1.0       # 高楼层主题权重，1.0~1.5
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -139,6 +141,8 @@ class PostAnalysis:
             "stocks": list(self.stocks),
             "stock_mentions": dict(self.stock_mentions),
             "stock_names": dict(self.stock_names),
+            "thread_reply_count": self.thread_reply_count,
+            "thread_weight": self.thread_weight,
         }
 
 
