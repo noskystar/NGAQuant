@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.config import config
 from src.contracts import (  # noqa: E402
     SENTIMENT_LABELS,
     BoardReport,
@@ -737,10 +738,19 @@ def _render_sidebar() -> dict:
         check_clicked = st.button("🔐 检查登录", width="stretch")
         st.divider()
 
+        source_options = [SOURCE_SAMPLE, SOURCE_LIVE, SOURCE_LOCAL]
+        default_source_index = 1 if cookie else 0
+        try:
+            from src.store.repository import Repository
+
+            if Repository().latest_report(config.nga.stid):
+                default_source_index = source_options.index(SOURCE_LOCAL)
+        except Exception:
+            pass
         source = st.radio(
-            "数据源", [SOURCE_SAMPLE, SOURCE_LIVE, SOURCE_LOCAL],
-            index=1 if cookie else 0,
-            help="无 Cookie 时默认使用内置示例报告；也可读取本地库中最近一次分析结果。",
+            "数据源", source_options,
+            index=default_source_index,
+            help="有本地快照时默认读取最近一次分析结果；也可实时抓取或使用内置示例。",
         )
         st.subheader("⚙️ 分析参数")
         list_pages = st.slider("列表页数", 1, 5, 2, help="每页约 20 个主题帖。")
