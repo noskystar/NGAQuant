@@ -1,458 +1,274 @@
+"""股票提取器 —— 旧 API 兼容层。
+
+历史上本模块维护着一份 115 只股票的手工字典，每次调用都要遍历整份字典并对
+每个别名跑正则。现在真正的匹配逻辑全部下沉到 :mod:`src.analyzer.stock_catalog`
+（全量 5583 只 A 股 + 字典树 + 拼音/别名消歧），本模块只负责：
+
+* 保留 ``Stock`` / ``extract_stock_codes`` / ``extract_stock_names`` /
+  ``extract_stocks`` / ``analyze_stock_mentions`` / ``get_stock_dict`` /
+  ``get_stock_by_alias`` 等公开 API，避免 Web、CLI、旧测试失效；
+* 保留 ``PINYIN_DICT`` 与 ``ALL_STOCKS`` 两个模块级常量（``ALL_STOCKS`` 改为
+  首次访问时从 Catalog 懒加载，避免 import 阶段就构建全量目录）；
+* 额外保留指数与少量港美股旧条目，仅用于 ``get_stock_dict`` /
+  ``get_stock_by_alias`` 的向后兼容，不参与文本匹配（目录已覆盖常用标的）。
+
+设计约定见 ``docs/ARCHITECTURE_V2.md`` 3.3 节。
 """
-股票提取器 - 从文本中提取股票名称和代码
-"""
+from __future__ import annotations
+
 import re
-from typing import List, Dict, Tuple, Set, Optional
 from dataclasses import dataclass
-from functools import lru_cache
+from typing import Dict, List, Optional
+
+from .stock_catalog import (
+    MANUAL_PINYIN,
+    StockCatalog,
+    StockInfo,
+    StockMatch,
+)
+
+__all__ = [
+    "Stock",
+    "ALL_STOCKS",
+    "PINYIN_DICT",
+    "A_SHARES",
+    "HK_SHARES",
+    "US_STOCKS",
+    "INDEXES",
+    "clean_text",
+    "extract_stock_codes",
+    "extract_stock_names",
+    "extract_stocks",
+    "analyze_stock_mentions",
+    "get_stock_dict",
+    "get_stock_by_alias",
+    "search_unknown_pinyin",
+    "get_catalog",
+]
+
 
 @dataclass
 class Stock:
-    """股票信息"""
+    """股票信息（旧接口；相等性与哈希都只按代码判定）。"""
+
     name: str
     code: str
-    market: str  # SH/SZ/HK/US/INDEX
+    market: str  # SH/SZ/BJ/HK/US/INDEX
     mention_count: int = 1
-    
-    def __hash__(self):
+
+    def __hash__(self) -> int:
         return hash(self.code)
-    
-    def __eq__(self, other):
+
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, Stock):
             return self.code == other.code
         return False
 
 
 # ==========================================
-# 股票字典 - 支持A股、港股、美股、指数
+# 目录单例
 # ==========================================
+_CATALOG: Optional[StockCatalog] = None
 
-A_SHARES = {
-    # 白酒
-    "贵州茅台": {"code": "600519", "market": "SH", "aliases": ["茅台", "贵州茅台", "600519"]},
-    "五粮液": {"code": "000858", "market": "SZ", "aliases": ["五粮液", "000858"]},
-    "泸州老窖": {"code": "000568", "market": "SZ", "aliases": ["泸州老窖", "老窖", "000568"]},
-    "洋河股份": {"code": "002304", "market": "SZ", "aliases": ["洋河", "洋河股份", "002304"]},
-    "山西汾酒": {"code": "600809", "market": "SH", "aliases": ["汾酒", "山西汾酒", "600809"]},
-    "古井贡酒": {"code": "000596", "market": "SZ", "aliases": ["古井贡", "古井贡酒", "000596"]},
-    "今世缘": {"code": "603369", "market": "SH", "aliases": ["今世缘", "603369"]},
-    
-    # 新能源
-    "比亚迪": {"code": "002594", "market": "SZ", "aliases": ["比亚迪", "002594", "BYD"]},
-    "宁德时代": {"code": "300750", "market": "SZ", "aliases": ["宁德", "宁德时代", "300750", "CATL"]},
-    "隆基绿能": {"code": "601012", "market": "SH", "aliases": ["隆基", "隆基绿能", "601012"]},
-    "通威股份": {"code": "600438", "market": "SH", "aliases": ["通威", "通威股份", "600438"]},
-    "阳光电源": {"code": "300274", "market": "SZ", "aliases": ["阳光电源", "300274"]},
-    "晶澳科技": {"code": "002459", "market": "SZ", "aliases": ["晶澳", "晶澳科技", "002459"]},
-    "天合光能": {"code": "688599", "market": "SH", "aliases": ["天合光能", "688599"]},
-    "晶科能源": {"code": "688223", "market": "SH", "aliases": ["晶科", "晶科能源", "688223"]},
-    "亿纬锂能": {"code": "300014", "market": "SZ", "aliases": ["亿纬锂能", "300014"]},
-    "天赐材料": {"code": "002709", "market": "SZ", "aliases": ["天赐材料", "002709"]},
-    "恩捷股份": {"code": "002812", "market": "SZ", "aliases": ["恩捷", "恩捷股份", "002812"]},
-    
-    # 银行
-    "招商银行": {"code": "600036", "market": "SH", "aliases": ["招行", "招商银行", "600036"]},
-    "平安银行": {"code": "000001", "market": "SZ", "aliases": ["平安银行", "000001"]},
-    "兴业银行": {"code": "601166", "market": "SH", "aliases": ["兴业", "兴业银行", "601166"]},
-    "宁波银行": {"code": "002142", "market": "SZ", "aliases": ["宁波银行", "002142"]},
-    "邮储银行": {"code": "601658", "market": "SH", "aliases": ["邮储", "邮储银行", "601658"]},
-    "工商银行": {"code": "601398", "market": "SH", "aliases": ["工行", "工商银行", "601398"]},
-    "建设银行": {"code": "601939", "market": "SH", "aliases": ["建行", "建设银行", "601939"]},
-    "农业银行": {"code": "601288", "market": "SH", "aliases": ["农行", "农业银行", "601288"]},
-    
-    # 券商
-    "中信证券": {"code": "600030", "market": "SH", "aliases": ["中信", "中信证券", "600030"]},
-    "东方财富": {"code": "300059", "market": "SZ", "aliases": ["东财", "东方财富", "300059"]},
-    "华泰证券": {"code": "601688", "market": "SH", "aliases": ["华泰", "华泰证券", "601688"]},
-    "国泰君安": {"code": "601211", "market": "SH", "aliases": ["国泰", "国泰君安", "601211"]},
-    
-    # 科技/半导体
-    "中芯国际": {"code": "688981", "market": "SH", "aliases": ["中芯", "中芯国际", "688981", "SMIC"]},
-    "海光信息": {"code": "688041", "market": "SH", "aliases": ["海光", "海光信息", "688041"]},
-    "北方华创": {"code": "002371", "market": "SZ", "aliases": ["北方华创", "002371"]},
-    "韦尔股份": {"code": "603501", "market": "SH", "aliases": ["韦尔", "韦尔股份", "603501"]},
-    "兆易创新": {"code": "603986", "market": "SH", "aliases": ["兆易创新", "603986"]},
-    "紫光国微": {"code": "002049", "market": "SZ", "aliases": ["紫光国微", "002049"]},
-    "科大讯飞": {"code": "002230", "market": "SZ", "aliases": ["讯飞", "科大讯飞", "002230"]},
-    "金山办公": {"code": "688111", "market": "SH", "aliases": ["金山", "金山办公", "688111"]},
-    "海康威视": {"code": "002415", "market": "SZ", "aliases": ["海康", "海康威视", "002415"]},
-    "立讯精密": {"code": "002475", "market": "SZ", "aliases": ["立讯", "立讯精密", "002475"]},
-    "京东方A": {"code": "000725", "market": "SZ", "aliases": ["京东方", "京东方A", "000725", "BOE"]},
-    "TCL科技": {"code": "000100", "market": "SZ", "aliases": ["TCL", "TCL科技", "000100"]},
-    
-    # 医药
-    "恒瑞医药": {"code": "600276", "market": "SH", "aliases": ["恒瑞", "恒瑞医药", "600276"]},
-    "迈瑞医疗": {"code": "300760", "market": "SZ", "aliases": ["迈瑞", "迈瑞医疗", "300760"]},
-    "药明康德": {"code": "603259", "market": "SH", "aliases": ["药明", "药明康德", "603259"]},
-    "爱尔眼科": {"code": "300015", "market": "SZ", "aliases": ["爱尔", "爱尔眼科", "300015"]},
-    "片仔癀": {"code": "600436", "market": "SH", "aliases": ["片仔癀", "600436"]},
-    "智飞生物": {"code": "300122", "market": "SZ", "aliases": ["智飞", "智飞生物", "300122"]},
-    
-    # 消费
-    "美的集团": {"code": "000333", "market": "SZ", "aliases": ["美的", "美的集团", "000333"]},
-    "格力电器": {"code": "000651", "market": "SZ", "aliases": ["格力", "格力电器", "000651"]},
-    "海尔智家": {"code": "600690", "market": "SH", "aliases": ["海尔", "海尔智家", "600690"]},
-    "伊利股份": {"code": "600887", "market": "SH", "aliases": ["伊利", "伊利股份", "600887"]},
-    "海天味业": {"code": "603288", "market": "SH", "aliases": ["海天", "海天味业", "603288"]},
-    "中国中免": {"code": "601888", "market": "SH", "aliases": ["中免", "中国中免", "601888"]},
-    "牧原股份": {"code": "002714", "market": "SZ", "aliases": ["牧原", "牧原股份", "002714"]},
-    
-    # 汽车
-    "长城汽车": {"code": "601633", "market": "SH", "aliases": ["长城", "长城汽车", "601633"]},
-    "长安汽车": {"code": "000625", "market": "SZ", "aliases": ["长安", "长安汽车", "000625"]},
-    "上汽集团": {"code": "600104", "market": "SH", "aliases": ["上汽", "上汽集团", "600104"]},
-    "福耀玻璃": {"code": "600660", "market": "SH", "aliases": ["福耀", "福耀玻璃", "600660"]},
-    "赛力斯": {"code": "601127", "market": "SH", "aliases": ["赛力斯", "601127", "小康"]},
-    "理想汽车": {"code": "LI", "market": "US", "aliases": ["理想", "理想汽车", "LI"]},
-    "蔚来": {"code": "NIO", "market": "US", "aliases": ["蔚来", "NIO"]},
-    "小鹏汽车": {"code": "XPEV", "market": "US", "aliases": ["小鹏", "小鹏汽车", "XPEV"]},
-    
-    # 能源/电力
-    "长江电力": {"code": "600900", "market": "SH", "aliases": ["长电", "长江电力", "600900"]},
-    "中国神华": {"code": "601088", "market": "SH", "aliases": ["神华", "中国神华", "601088"]},
-    "陕西煤业": {"code": "601225", "market": "SH", "aliases": ["陕煤", "陕西煤业", "601225"]},
-    "华能水电": {"code": "600025", "market": "SH", "aliases": ["华能水电", "600025"]},
-    "中国核电": {"code": "601985", "market": "SH", "aliases": ["核电", "中国核电", "601985"]},
-    "三峡能源": {"code": "600905", "market": "SH", "aliases": ["三峡", "三峡能源", "600905"]},
-    "中国石油": {"code": "601857", "market": "SH", "aliases": ["中石油", "中国石油", "601857", "PetroChina"]},
-    "中国海油": {"code": "600938", "market": "SH", "aliases": ["中海油", "中国海油", "600938", "CNOOC"]},
-    
-    # 中字头/国企
-    "中国移动": {"code": "600941", "market": "SH", "aliases": ["移动", "中国移动", "600941"]},
-    "中国电信": {"code": "601728", "market": "SH", "aliases": ["电信", "中国电信", "601728"]},
-    "中国联通": {"code": "600050", "market": "SH", "aliases": ["联通", "中国联通", "600050"]},
-    "中国船舶": {"code": "600150", "market": "SH", "aliases": ["船舶", "中国船舶", "600150"]},
-    "中国建筑": {"code": "601668", "market": "SH", "aliases": ["中建", "中国建筑", "601668"]},
-    "中国中铁": {"code": "601390", "market": "SH", "aliases": ["中铁", "中国中铁", "601390"]},
-    "中国铁建": {"code": "601186", "market": "SH", "aliases": ["铁建", "中国铁建", "601186"]},
-    "中国交建": {"code": "601800", "market": "SH", "aliases": ["中交", "中国交建", "601800"]},
+
+def get_catalog() -> StockCatalog:
+    """返回全量股票目录单例（首次调用时构建并缓存）。"""
+    global _CATALOG
+    if _CATALOG is None:
+        _CATALOG = StockCatalog.load()
+    return _CATALOG
+
+
+def _to_stock(match: StockMatch) -> Stock:
+    return Stock(
+        name=match.name,
+        code=match.code,
+        market=match.market,
+        mention_count=match.count,
+    )
+
+
+def clean_text(text: str) -> str:
+    """清理文本：去 HTML 标签与特殊符号，保留中文/英文/数字/空格。"""
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9\.\s]", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+# ==========================================
+# 提取 API
+# ==========================================
+def extract_stock_codes(text: str) -> List[Stock]:
+    """从文本中提取 6 位股票代码（带交易所前缀白名单与数字边界）。
+
+    结果按代码聚合，``mention_count`` 为该代码在文本中的出现次数。
+    """
+    if not text:
+        return []
+    return [_to_stock(m) for m in get_catalog().match_codes(text)]
+
+
+def extract_stock_names(text: str) -> List[Stock]:
+    """从文本中提取股票名称 / 别名 / 拼音缩写（不含纯代码命中）。
+
+    ``mention_count`` 只统计名称类别名的出现次数；同一只股票的代码命中不计入
+    （需要总次数请用 :func:`extract_stocks`）。
+    """
+    if not text:
+        return []
+    catalog = get_catalog()
+    matches = catalog.match(text)
+    code_counts = {m.code: m.count for m in catalog.match_codes(text)}
+    stocks: List[Stock] = []
+    for match in matches:
+        name_hits = match.count - code_counts.get(match.code, 0)
+        if name_hits <= 0:
+            continue
+        stocks.append(Stock(
+            name=match.name,
+            code=match.code,
+            market=match.market,
+            mention_count=name_hits,
+        ))
+    return stocks
+
+
+def extract_stocks(text: str, search_pinyin: bool = False) -> List[Stock]:
+    """从文本中提取所有股票（名称 + 代码 + 拼音缩写），按代码去重。
+
+    Args:
+        text: 原始文本（可含 HTML、全角字符）。
+        search_pinyin: 兼容旧参数；Catalog 已内置拼音匹配，此参数被忽略。
+
+    结果按代码聚合，``mention_count`` 为该股票所有别名在文本中的出现总次数。
+    """
+    if not text:
+        return []
+    seen: Dict[str, Stock] = {}
+    for match in get_catalog().match(text):
+        existing = seen.get(match.code)
+        if existing is None:
+            seen[match.code] = _to_stock(match)
+        else:
+            existing.mention_count += match.count
+    return list(seen.values())
+
+
+def analyze_stock_mentions(posts: List[str]) -> List[Stock]:
+    """统计多条帖子的股票提及，按累计 ``mention_count`` 降序返回。
+
+    同一只股票在多篇帖子里会被累加；返回顺序稳定（次数相同按代码升序），
+    便于 Web 端展示热门个股。
+    """
+    aggregated: Dict[str, Stock] = {}
+    for post in posts or []:
+        for stock in extract_stocks(post):
+            existing = aggregated.get(stock.code)
+            if existing is None:
+                aggregated[stock.code] = stock
+            else:
+                existing.mention_count += stock.mention_count
+    return sorted(
+        aggregated.values(),
+        key=lambda item: (-item.mention_count, item.code),
+    )
+
+
+# ==========================================
+# 旧字典常量（兼容 import）
+# ==========================================
+_STOCK_DICT: Optional[Dict[str, Dict]] = None
+
+
+def _stock_dict_from_catalog() -> Dict[str, Dict]:
+    """把 Catalog 转成旧格式 ``{name: {"code", "market", "aliases"}}``（带缓存）。"""
+    global _STOCK_DICT
+    if _STOCK_DICT is not None:
+        return _STOCK_DICT
+    catalog = get_catalog()
+    data: Dict[str, Dict] = {}
+    for info in catalog:
+        data[info.name] = {
+            "code": info.code,
+            "market": info.market,
+            "aliases": list(info.aliases),
+        }
+    for name, info in _LEGACY_STOCKS.items():
+        data.setdefault(name, dict(info))
+    _STOCK_DICT = data
+    return data
+
+
+def get_stock_dict() -> Dict[str, Dict]:
+    """获取完整股票字典（全量 A 股 + 少量港美股/指数兼容条目）。
+
+    返回浅拷贝，调用方修改不会污染内部缓存。
+    """
+    return dict(_stock_dict_from_catalog())
+
+
+# ==========================================
+# 指数 / 旧版港美股（仅兼容查询，不参与文本匹配）
+# ==========================================
+INDEXES: Dict[str, Dict] = {
+    "上证指数": {"code": "000001", "market": "INDEX",
+                 "aliases": ["上证", "上证指数", "000001", "沪指", "大盘"]},
+    "深证成指": {"code": "399001", "market": "INDEX",
+                 "aliases": ["深证", "深证成指", "399001", "深成指"]},
+    "创业板指": {"code": "399006", "market": "INDEX",
+                 "aliases": ["创业板", "创业板指", "399006"]},
+    "科创50": {"code": "000688", "market": "INDEX",
+               "aliases": ["科创", "科创50", "000688"]},
+    "沪深300": {"code": "000300", "market": "INDEX",
+                "aliases": ["沪深300", "000300", "hs300"]},
+    "上证50": {"code": "000016", "market": "INDEX", "aliases": ["上证50", "000016"]},
+    "中证500": {"code": "000905", "market": "INDEX", "aliases": ["中证500", "000905"]},
+    "中证1000": {"code": "000852", "market": "INDEX", "aliases": ["中证1000", "000852"]},
+    "恒生指数": {"code": "HSI", "market": "INDEX",
+                 "aliases": ["恒指", "恒生", "HSI", "HangSeng"]},
+    "纳斯达克": {"code": "IXIC", "market": "INDEX",
+                 "aliases": ["纳指", "纳斯达克", "IXIC", "Nasdaq"]},
+    "标普500": {"code": "SPX", "market": "INDEX",
+                "aliases": ["标普", "标普500", "SPX", "S&P500"]},
+    "道琼斯": {"code": "DJI", "market": "INDEX",
+               "aliases": ["道指", "道琼斯", "DJI", "DowJones"]},
 }
 
-HK_SHARES = {
-    "腾讯控股": {"code": "00700", "market": "HK", "aliases": ["腾讯", "00700", "Tencent"]},
-    "阿里巴巴": {"code": "09988", "market": "HK", "aliases": ["阿里", "阿里巴巴", "09988", "BABA", "Alibaba"]},
-    "美团": {"code": "03690", "market": "HK", "aliases": ["美团", "03690", "Meituan"]},
-    "京东": {"code": "09618", "market": "HK", "aliases": ["京东", "09618", "JD", "京东集团"]},
-    "小米集团": {"code": "01810", "market": "HK", "aliases": ["小米", "01810", "Xiaomi", "雷军"]},
-    "比亚迪股份": {"code": "01211", "market": "HK", "aliases": ["比亚迪H", "01211"]},
+HK_SHARES: Dict[str, Dict] = {
+    "京东": {"code": "09618", "market": "HK", "aliases": ["京东", "09618", "JD"]},
     "网易": {"code": "09999", "market": "HK", "aliases": ["网易", "09999", "NetEase"]},
     "百度": {"code": "09888", "market": "HK", "aliases": ["百度", "09888", "Baidu"]},
     "快手": {"code": "01024", "market": "HK", "aliases": ["快手", "01024", "Kuaishou"]},
     "港交所": {"code": "00388", "market": "HK", "aliases": ["港交所", "00388", "HKEX"]},
-    "中芯国际H": {"code": "00981", "market": "HK", "aliases": ["中芯H", "00981", "SMIC H"]},
-    "药明生物": {"code": "02269", "market": "HK", "aliases": ["药明生物", "02269", "WuXi Biologics"]},
+    "中芯国际H": {"code": "00981", "market": "HK", "aliases": ["中芯H", "00981"]},
+    "药明生物": {"code": "02269", "market": "HK", "aliases": ["药明生物", "02269"]},
+    "比亚迪股份": {"code": "01211", "market": "HK", "aliases": ["比亚迪H", "01211"]},
 }
 
-US_STOCKS = {
-    "苹果": {"code": "AAPL", "market": "US", "aliases": ["苹果", "AAPL", "Apple"]},
+US_STOCKS: Dict[str, Dict] = {
     "微软": {"code": "MSFT", "market": "US", "aliases": ["微软", "MSFT", "Microsoft"]},
-    "谷歌": {"code": "GOOGL", "market": "US", "aliases": ["谷歌", "GOOGL", "Google", "Alphabet"]},
+    "谷歌": {"code": "GOOGL", "market": "US", "aliases": ["谷歌", "GOOGL", "Google"]},
     "亚马逊": {"code": "AMZN", "market": "US", "aliases": ["亚马逊", "AMZN", "Amazon"]},
-    "特斯拉": {"code": "TSLA", "market": "US", "aliases": ["特斯拉", "TSLA", "Tesla"]},
-    "英伟达": {"code": "NVDA", "market": "US", "aliases": ["英伟达", "NVDA", "NVIDIA", "nvdia"]},
     "Meta": {"code": "META", "market": "US", "aliases": ["Meta", "Facebook", "脸书"]},
     "台积电": {"code": "TSM", "market": "US", "aliases": ["台积电", "TSM", "TSMC"]},
     "AMD": {"code": "AMD", "market": "US", "aliases": ["AMD", "超威"]},
     "英特尔": {"code": "INTC", "market": "US", "aliases": ["英特尔", "INTC", "Intel"]},
-    "奈飞": {"code": "NFLX", "market": "US", "aliases": ["奈飞", "NFLX", "Netflix", "网飞"]},
+    "奈飞": {"code": "NFLX", "market": "US", "aliases": ["奈飞", "NFLX", "Netflix"]},
     "博通": {"code": "AVGO", "market": "US", "aliases": ["博通", "AVGO", "Broadcom"]},
+    "理想汽车": {"code": "LI", "market": "US", "aliases": ["理想", "理想汽车", "LI"]},
+    "蔚来": {"code": "NIO", "market": "US", "aliases": ["蔚来", "NIO"]},
+    "小鹏汽车": {"code": "XPEV", "market": "US", "aliases": ["小鹏", "小鹏汽车", "XPEV"]},
 }
 
-INDEXES = {
-    "上证指数": {"code": "000001", "market": "INDEX", "aliases": ["上证", "上证指数", "000001", "沪指", "大盘"]},
-    "深证成指": {"code": "399001", "market": "INDEX", "aliases": ["深证", "深证成指", "399001", "深成指"]},
-    "创业板指": {"code": "399006", "market": "INDEX", "aliases": ["创业板", "创业板指", "399006", "创业版"]},
-    "科创50": {"code": "000688", "market": "INDEX", "aliases": ["科创", "科创50", "000688", "科创板"]},
-    "沪深300": {"code": "000300", "market": "INDEX", "aliases": ["沪深300", "000300", "hs300"]},
-    "上证50": {"code": "000016", "market": "INDEX", "aliases": ["上证50", "000016"]},
-    "中证500": {"code": "000905", "market": "INDEX", "aliases": ["中证500", "000905"]},
-    "中证1000": {"code": "000852", "market": "INDEX", "aliases": ["中证1000", "000852"]},
-    "恒生指数": {"code": "HSI", "market": "INDEX", "aliases": ["恒指", "恒生", "HSI", "HangSeng"]},
-    "纳斯达克": {"code": "IXIC", "market": "INDEX", "aliases": ["纳指", "纳斯达克", "IXIC", "Nasdaq"]},
-    "标普500": {"code": "SPX", "market": "INDEX", "aliases": ["标普", "标普500", "SPX", "S&P500"]},
-    "道琼斯": {"code": "DJI", "market": "INDEX", "aliases": ["道指", "道琼斯", "DJI", "DowJones"]},
-}
+_LEGACY_STOCKS: Dict[str, Dict] = {**INDEXES, **HK_SHARES, **US_STOCKS}
 
-# 合并所有股票
-ALL_STOCKS = {**A_SHARES, **HK_SHARES, **US_STOCKS, **INDEXES}
-
-
-def get_stock_dict() -> Dict[str, Dict]:
-    """
-    获取完整股票字典
-    
-    Returns:
-        股票字典，包含所有A股、港股、美股和指数
-    """
-    return ALL_STOCKS.copy()
-
-
-def get_stock_by_alias(alias: str) -> Optional[Stock]:
-    """
-    通过别名查找股票
-    
-    Args:
-        alias: 股票别名（名称、代码、拼音缩写或别名）
-        
-    Returns:
-        找到的股票信息，找不到返回None
-    """
-    alias = alias.strip()
-    alias_upper = alias.upper()
-    
-    # 1. 先查拼音缩写字典（O(1) 查找）
-    if alias_upper in PINYIN_DICT:
-        name = PINYIN_DICT[alias_upper]
-        if name in ALL_STOCKS:
-            info = ALL_STOCKS[name]
-            return Stock(name=name, code=info['code'], market=info['market'])
-    
-    # 2. 再查完整股票字典（代码或别名匹配）
-    for name, info in ALL_STOCKS.items():
-        if info['code'] == alias:
-            return Stock(name=name, code=info['code'], market=info['market'])
-        if alias_upper in [a.upper() for a in info.get('aliases', [])]:
-            return Stock(name=name, code=info['code'], market=info['market'])
-    
-    return None
-
-
-def clean_text(text: str) -> str:
-    """清理文本"""
-    # 去除HTML标签
-    text = re.sub(r'<[^>]+>', '', text)
-    # 去除特殊字符，保留中文、英文、数字
-    text = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9\.\s]', ' ', text)
-    # 合并多余空格
-    text = re.sub(r'\s+', ' ', text)
-    return text.strip()
-
-
-def extract_stock_codes(text: str) -> List[Stock]:
-    """
-    从文本中提取6位数字股票代码
-    
-    Args:
-        text: 原始文本
-        
-    Returns:
-        股票列表
-    """
-    stocks = []
-    
-    # 提取A股代码 (6位数字)
-    # 沪市：600/601/603/688开头
-    # 深市：000/001/002/300开头
-    code_pattern = r'(?<![\d])(600\d{3}|601\d{3}|603\d{3}|605\d{3}|688\d{3}|000\d{3}|001\d{3}|002\d{3}|003\d{3}|300\d{3}|301\d{3})(?![\d])'
-    codes = re.findall(code_pattern, text)
-    
-    for code in codes:
-        # 判断市场
-        if code.startswith('6') or code.startswith('688'):
-            market = "SH"
-        else:
-            market = "SZ"
-        
-        # 尝试查找股票名称
-        name = code  # 默认使用代码作为名称
-        for stock_name, info in A_SHARES.items():
-            if info['code'] == code:
-                name = stock_name
-                break
-        
-        stocks.append(Stock(name=name, code=code, market=market))
-    
-    return stocks
-
-
-def extract_stock_names(text: str) -> List[Stock]:
-    """
-    从文本中提取股票名称（支持中文名和拼音缩写）
-
-    Args:
-        text: 原始文本
-
-    Returns:
-        股票列表
-    """
-    stocks = []
-    seen_names = set()  # 避免重复
-
-    # 1. 先从原始文本匹配拼音缩写（BYD、NDSD 等）
-    raw_upper = text.upper()
-    for pinyin, name in PINYIN_DICT.items():
-        if name in seen_names:
-            continue
-        pattern = r'(?<![A-Z])' + re.escape(pinyin) + r'(?![A-Z0-9])'
-        if re.search(pattern, raw_upper):
-            info = ALL_STOCKS.get(name, {})
-            stocks.append(Stock(
-                name=name,
-                code=info.get('code', ''),
-                market=info.get('market', ''),
-                mention_count=1
-            ))
-            seen_names.add(name)
-
-    # 2. 再从清理后文本匹配中文名称和代码
-    cleaned = clean_text(text)
-
-    for name, info in ALL_STOCKS.items():
-        if name in seen_names:
-            continue
-        aliases = info.get('aliases', [])
-        mention_count = 0
-
-        for alias in aliases:
-            pattern = r'(?<![一-龥a-zA-Z])' + re.escape(alias) + r'(?![一-龥a-zA-Z0-9])'
-            matches = re.findall(pattern, cleaned, re.IGNORECASE)
-            mention_count += len(matches)
-
-        if mention_count > 0:
-            stocks.append(Stock(
-                name=name,
-                code=info['code'],
-                market=info['market'],
-                mention_count=mention_count
-            ))
-            seen_names.add(name)
-
-    return stocks
-
-def extract_stocks(text: str, search_pinyin: bool = False) -> List["Stock"]:
-    """
-    从文本中提取所有股票信息（代码+名称+拼音缩写）
-    
-    Args:
-        text: 原始文本
-        search_pinyin: 是否用 akshare 搜索未知拼音缩写
-                         默认为 False（避免全量拼音库匹配开销）
-                         当文本包含可疑4-6字母缩写时自动开启
-        
-    Returns:
-        去重后的股票列表
-    """
-    code_stocks = extract_stock_codes(text)
-    name_stocks = extract_stock_names(text)
-    
-    stock_dict = {}
-    already_found = set()
-    
-    for stock in code_stocks + name_stocks:
-        code = stock.code
-        if code in stock_dict:
-            stock_dict[code].mention_count += stock.mention_count
-        else:
-            stock_dict[code] = stock
-        already_found.add(stock.name)
-    
-    # 智能拼音搜索：文本包含可疑4-6字母缩写时自动开启
-    if not search_pinyin:
-        has_abbr = re.search(r'(?<![A-Za-z0-9])([A-Z]{4,6})(?![A-Za-z0-9])', text.upper())
-        search_pinyin = bool(has_abbr)
-    
-    if search_pinyin:
-        extra = search_unknown_pinyin(text, already_found)
-        for stock in extra:
-            if stock.code not in stock_dict:
-                stock_dict[stock.code] = stock
-    
-    return list(stock_dict.values())
-
-
-def analyze_stock_mentions(posts: List[str]) -> List[Stock]:
-    """
-    分析帖子中股票提及情况
-    
-    Args:
-        posts: 帖子内容列表
-        
-    Returns:
-        按提及次数排序的股票列表
-    """
-    all_stocks: Dict[str, Stock] = {}
-    
-    for post in posts:
-        stocks = extract_stocks(post, search_pinyin=False)
-        for stock in stocks:
-            code = stock.code
-            if code in all_stocks:
-                all_stocks[code].mention_count += stock.mention_count
-            else:
-                all_stocks[code] = stock
-    
-    # 按提及次数排序
-    sorted_stocks = sorted(
-        all_stocks.values(), 
-        key=lambda x: x.mention_count, 
-        reverse=True
-    )
-    
-    return sorted_stocks
 
 # ==========================================
-# 拼音缩写股票字典
-# 股民论坛常用拼音缩写，匹配股票中文名
+# PINYIN_DICT：人工缩写表 + 旧指数/HK/US 条目
 # ==========================================
-PINYIN_DICT = {
-    # A股著名公司
-    "GZMT": "贵州茅台", "MZMT": "贵州茅台", "MTJJ": "贵州茅台",
-    "WLY": "五粮液",
-    "LZLJ": "泸州老窖",
-    "YHGF": "洋河股份",
-    "SXFJ": "山西汾酒",
-    "GJGJ": "古井贡酒",
-    "BYD": "比亚迪",
-    "NDSD": "宁德时代", "ND": "宁德时代",
-    "LJLN": "隆基绿能",
-    "TWGF": "通威股份",
-    "YGDY": "阳光电源",
-    "JAKJ": "晶澳科技",
-    "THGN": "天合光能",
-    "JKYN": "晶科能源",
-    "TCCL": "天赐材料",
-    "EJGF": "恩捷股份",
-    "ZSYH": "招商银行",
-    "PAYH": "平安银行",
-    "XYZH": "兴业银行",
-    "NBYH": "宁波银行",
-    "GSYH": "工商银行",
-    "JSYH": "建设银行",
-    "NYZH": "农业银行",
-    "ZXZQ": "中信证券",
-    "DFCF": "东方财富",
-    "HTZQ": "华泰证券",
-    "GTJA": "国泰君安",
-    "ZXGJ": "中芯国际",
-    "HGXX": "海光信息",
-    "BFHC": "北方华创",
-    "WEHF": "韦尔股份",
-    "ZYCX": "兆易创新",
-    "ZGGW": "紫光国微",
-    "KFXF": "科大讯飞",
-    "JSBG": "金山办公",
-    "HKSW": "海康威视",
-    "LXMJ": "立讯精密",
-    "JDFA": "京东方A",
-    "HRYY": "恒瑞医药",
-    "MRYL": "迈瑞医疗",
-    "YMKD": "药明康德",
-    "AEYK": "爱尔眼科",
-    "ZFSW": "智飞生物",
-    "MDJT": "美的集团",
-    "GLDQ": "格力电器",
-    "YLGF": "伊利股份",
-    "ZGZM": "中国中免",
-    "CCQC": "长城汽车",
-    "CAQC": "长安汽车",
-    "TXGK": "腾讯控股",
-    "ALBB": "阿里巴巴", "AL": "阿里巴巴",
-    "MT": "美团",
-    "JD": "京东",
-    "XMJT": "小米集团",
-    "WY": "网易",
-    "BD": "百度",
-    # 指数
+_LEGACY_PINYIN: Dict[str, str] = {
+    # 指数（旧字典）
     "SZZS": "上证指数", "SZ": "上证指数", "沪指": "上证指数",
     "SZCZ": "深证成指", "深成指": "深证成指",
     "CYBZ": "创业板指", "CYB": "创业板指",
@@ -462,116 +278,92 @@ PINYIN_DICT = {
     "NSDK": "纳斯达克", "纳指": "纳斯达克",
     "SPX": "标普500",
     "DJI": "道琼斯",
+    # 旧版港美股
+    "JD": "京东", "WY": "网易", "BD": "百度", "KS": "快手",
+    "HKEX": "港交所", "MSFT": "微软", "GOOGL": "谷歌", "AMZN": "亚马逊",
+    "META": "Meta", "TSM": "台积电", "AMD": "AMD", "INTC": "英特尔",
+    "NFLX": "奈飞", "AVGO": "博通", "LI": "理想汽车", "NIO": "蔚来",
+    "XPEV": "小鹏汽车",
 }
 
+PINYIN_DICT: Dict[str, str] = {**MANUAL_PINYIN, **_LEGACY_PINYIN}
 
-# 测试
+def __getattr__(name: str):
+    """模块级懒加载：``ALL_STOCKS`` / ``A_SHARES`` 首次访问时才构建全量目录。"""
+    if name == "ALL_STOCKS":
+        data = _stock_dict_from_catalog()
+        globals()["ALL_STOCKS"] = data
+        return data
+    if name == "A_SHARES":
+        data = {
+            n: d for n, d in _stock_dict_from_catalog().items()
+            if d.get("market") in ("SH", "SZ", "BJ")
+        }
+        globals()["A_SHARES"] = data
+        return data
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# ==========================================
+# 旧查询 API
+# ==========================================
+def get_stock_by_alias(alias: str) -> Optional[Stock]:
+    """通过代码 / 名称 / 别名 / 拼音缩写查找股票，找不到返回 ``None``。"""
+    if not alias:
+        return None
+    alias = alias.strip()
+    catalog = get_catalog()
+
+    info: Optional[StockInfo] = catalog.lookup_alias(alias)
+    if info is not None:
+        return Stock(name=info.name, code=info.code, market=info.market)
+
+    # 旧版 2 字母缩写 / 指数 / 港美股兜底
+    legacy_name = PINYIN_DICT.get(alias.upper())
+    if legacy_name:
+        found = _stock_dict_from_catalog().get(legacy_name)
+        if found:
+            return Stock(name=legacy_name, code=found["code"], market=found["market"])
+
+    # 只扫旧版兼容表（指数/港美股），Catalog 条目上面已经查过，避免全量遍历
+    upper = alias.upper()
+    for name, info_dict in _LEGACY_STOCKS.items():
+        if info_dict.get("code") == alias:
+            return Stock(name=name, code=info_dict["code"], market=info_dict["market"])
+        if upper in [str(a).upper() for a in info_dict.get("aliases", [])]:
+            return Stock(name=name, code=info_dict["code"], market=info_dict["market"])
+    return None
+
+
+def search_unknown_pinyin(text: str, already_found: set) -> List[Stock]:
+    """兼容旧接口：从文本中按拼音缩写补齐股票。
+
+    Catalog 已内置拼音匹配，这里只对 ``already_found`` 之外的结果去重后返回。
+    """
+    if not text:
+        return []
+    seen = {str(item) for item in (already_found or set())}
+    results: List[Stock] = []
+    for stock in extract_stocks(text):
+        if stock.name in seen or stock.code in seen:
+            continue
+        seen.add(stock.name)
+        results.append(stock)
+    return results
+
+
+# 测试入口：``./venv/bin/python -m src.analyzer.stock_extractor``
 if __name__ == "__main__":
-    test_cases = [
+    _test_cases = [
         "今天茅台又跌了，我觉得600519可以抄底了。比亚迪最近不错，002594可以关注。",
         "宁德时代300750也有机会，新能源看好隆基601012和阳光电源",
         "纳指科技股大涨，AAPL和NVDA创新高，特斯拉TSLA回调",
         "腾讯00700和阿里09988港股反弹，小米01810也不错",
         "上证指数和创业板指都涨了，沪深300 hs300看好",
     ]
-    
-    for i, text in enumerate(test_cases, 1):
-        print(f"\n测试 {i}: {text[:50]}...")
-        stocks = extract_stocks(text, search_pinyin=False)
-        print(f"提取到 {len(stocks)} 只股票:")
-        for stock in stocks:
-            print(f"  - {stock.name} ({stock.code}.{stock.market}) x{stock.mention_count}")
-
-
-# ==========================================
-# 拼音缩写实时搜索（通过 akshare 实现）
-# ==========================================
-import re as _re
-from pypinyin import lazy_pinyin as _lazy_pinyin
-from typing import Dict, List, Optional, Set
-
-# 全局缓存：pinyin_abbr -> Stock
-_pinyin_search_cache: Dict[str, Optional['Stock']] = {}
-_stock_pinyin_map: Dict[str, 'Stock'] = {}  # name -> Stock, built lazily
-
-def _get_pinyin_key(name: str) -> str:
-    """获取股票名称的拼音前5字符作为匹配键（减少4字首字母重复率）"""
-    pinyins = _lazy_pinyin(name)
-    full_pinyin = ''.join(p for p in pinyins if p)
-    return full_pinyin[:5].upper()
-
-def _build_pinyin_map():
-    """延迟加载股票拼音映射表（key=拼音前5字符 -> [Stock]，只执行一次）"""
-    global _stock_pinyin_map
-    if _stock_pinyin_map:
-        return
-    
-    try:
-        import akshare as ak
-        df = ak.stock_info_a_code_name()
-        for _, row in df.iterrows():
-            code = str(row['code'])
-            name = str(row['name']).strip()
-            if not name or len(code) != 6:
-                continue
-            market = 'SH' if code.startswith(('6', '5', '9')) else 'SZ'
-            stock = Stock(name=name, code=code, market=market)
-            full_pinyin = ''.join(_lazy_pinyin(name)).upper()
-            key = full_pinyin[:5]
-            if key:
-                if key not in _stock_pinyin_map:
-                    _stock_pinyin_map[key] = []
-                _stock_pinyin_map[key].append(stock)
-        print(f"[股票拼音库] 已加载 {len(_stock_pinyin_map)} 只股票(去重前{len(df)}只)")
-    except Exception as e:
-        print(f"[股票拼音库] 加载失败: {e}")
-
-def search_unknown_pinyin(text: str, already_found: set) -> List["Stock"]:
-    """
-    搜索文本中未匹配的拼音缩写股票
-
-    两路搜索:
-    1. ASCII字母序列(4-6位)查PINYIN_DICT已知缩写(如ZWHL、YLCM)
-    2. 中文文本转拼音后，提取5字前缀滑动窗口，查拼音映射表
-    """
-    results = []
-
-    # 第一路：ASCII缩写查字典
-    ascii_abbrs = re.findall(r'(?<![A-Za-z0-9])([A-Z]{4,6})(?![A-Za-z0-9])', text.upper())
-    for abbr in set(ascii_abbrs):
-        if abbr in _pinyin_search_cache:
-            stock = _pinyin_search_cache[abbr]
-            if stock and stock.name not in already_found:
-                results.append(stock)
-            continue
-        stock = PINYIN_DICT.get(abbr)
-        _pinyin_search_cache[abbr] = stock
-        if stock and stock.name not in already_found:
-            results.append(stock)
-
-    # 第二路：中文转拼音，5字前缀滑动窗口匹配
-    _build_pinyin_map()
-    if not _stock_pinyin_map:
-        return results
-
-    text_pinyin = ''.join(_lazy_pinyin(text)).upper()
-
-    seen_keys = set()
-    for i in range(len(text_pinyin) - 4):
-        key = text_pinyin[i:i+5]
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        
-        stocks = _stock_pinyin_map.get(key, [])
-        for stock in stocks:
-            if stock.name in already_found:
-                continue
-            if stock.name not in _pinyin_search_cache:
-                _pinyin_search_cache[stock.name] = stock
-            if stock.name not in already_found:
-                results.append(stock)
-
-    return results
-
-
+    for _i, _text in enumerate(_test_cases, 1):
+        print(f"\n测试 {_i}: {_text[:50]}...")
+        _stocks = extract_stocks(_text)
+        print(f"提取到 {len(_stocks)} 只股票:")
+        for _stock in _stocks:
+            print(f"  - {_stock.name} ({_stock.code}.{_stock.market}) x{_stock.mention_count}")

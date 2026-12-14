@@ -35,12 +35,20 @@ ENV/
 *~
 
 # Project specific
-data/
+# 保留股票目录等随代码发布的数据；忽略数据库、Cookie、缓存
+data/*
+!data/a_stock_list.csv
+!data/stock_aliases.json
+!data/.gitkeep
 logs/
 output/
 *.db
 *.sqlite
 *.sqlite3
+
+# NGA cookies（任何位置都不要提交）
+nga_cookie.txt
+cookie.txt
 
 # Config (except example)
 config.yaml

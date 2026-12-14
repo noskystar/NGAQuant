@@ -18,9 +18,8 @@ loguru>=0.7.0
 # 重试机制
 tenacity>=8.2.0
 
-# 异步
+# 异步（requests 为主，aiohttp 预留）
 aiohttp>=3.9.0
-asyncio>=3.4.3
 
 # 定时调度
 apscheduler>=3.10.0

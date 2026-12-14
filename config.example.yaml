@@ -1,72 +1,71 @@
-# NGAQuant 配置文件示例
-# 复制此文件为 config.yaml 并填写实际值
-
 # ==========================================
-# API 配置
+# NGAQuant v2 配置模板
+# 复制为 config.yaml 后按需修改；也可全部走环境变量。
 # ==========================================
 
-# Kimi API (用于情感分析)
-minimax:
-  api_key: "your_minimax_api_key_here"  # 从 https://platform.moonshot.cn/ 获取
-  base_url: "http://api.minimaxi.com/v1"
-  model: "MiniMax-M2.7"  # 或 kimi-k2-0711
-
-# ==========================================
-# 飞书机器人 (用于推送通知)
-# ==========================================
-feishu:
-  webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx"
-  # 从飞书群机器人设置中获取
-
-# ==========================================
-# NGA 配置
-# ==========================================
+# ---------- NGA 板块与爬虫 ----------
 nga:
-  # 可选：Cookie 用于访问需要登录的帖子
-  # 从浏览器开发者工具中复制
+  # 大时代新板块（原大时代 fid=-7 已关闭）
+  stid: "47206901"
+  base_url: "https://bbs.nga.cn"
+
+  # NGA 已禁止游客访问，必须登录 Cookie。
+  # 也可以不写在这里，改用：
+  #   环境变量 NGA_COOKIE
+  #   data/nga_cookie.txt
+  #   python cli.py auth --cookie '...'
   cookie: ""
-  
-  # 请求间隔（秒）
-  request_delay: 2
-  
-  # 超时时间（秒）
+
+  # 限速：每个请求之间至少间隔多少秒（别调太低，容易触发风控）
+  request_delay: 2.0
   timeout: 30
 
-# ==========================================
-# 监控配置
-# ==========================================
-monitor:
-  # 默认检查间隔（秒）
-  default_interval: 300  # 5分钟
-  
-  # 情绪变化阈值（触发通知）
-  emotion_change_threshold: 0.15  # 15%
-  
-  # 最大监控帖子数
-  max_threads: 10
+  # 板块列表抓几页（1 页约 20 主题）
+  list_pages: 1
+  # 每个主题帖从最新页往前抓几页（1 页约 20 楼）
+  thread_pages: 3
+  # 单轮最多分析多少个主题帖
+  max_threads: 30
 
-# ==========================================
-# 分析配置
-# ==========================================
+# ---------- 分析口径 ----------
 analysis:
-  # 默认分析页数
-  default_max_pages: 5
-  
-  # 情感分析置信度阈值
-  min_confidence: 0.6
-  
-  # 热门股票显示数量
-  top_stocks_limit: 10
+  # 只分析最近 N 小时的回复；0 = 不限（首次回填历史时可用 168 或 0）
+  max_hours: 72
+  # 个股至少被多少个帖子提及才进入榜单
+  min_post_count: 2
+  # 榜单/信号展示数量
+  top_stocks_limit: 20
+  top_signals_limit: 15
+  # 是否默认启用 LLM（关闭时完全离线，效果已足够）
+  use_llm: false
 
-# ==========================================
-# 回测配置
-# ==========================================
+# ---------- 可选 LLM 增强 ----------
+# 不配置也能用：情感分析默认走内置财经词典。
+llm:
+  enabled: false
+  api_key: ""                       # 或设置 MINIMAX_API_KEY 环境变量
+  base_url: "https://api.minimaxi.com/v1"
+  model: "MiniMax-M2.7"
+  timeout: 60
+  max_retries: 2
+
+# ---------- 飞书推送（可选） ----------
+feishu:
+  webhook_url: ""                   # 或设置 FEISHU_WEBHOOK
+
+# ---------- 定时监控 ----------
+monitor:
+  default_interval: 1800            # 秒，30 分钟
+  emotion_change_threshold: 0.15
+  max_threads: 30
+
+# ---------- 存储 ----------
+storage:
+  db_path: "data/ngaquant.db"
+  output_dir: "output"
+
+# ---------- 回测（预留） ----------
 backtest:
-  # 初始资金
   initial_capital: 100000.0
-  
-  # 手续费率
-  commission_rate: 0.0003  # 万3
-  
-  # 滑点
-  slippage: 0.001  # 0.1%
+  commission_rate: 0.0003
+  slippage: 0.001

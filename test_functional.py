@@ -1,253 +1,109 @@
 #!/usr/bin/env python3
+"""离线功能自检（不访问网络、不需要 Cookie）。
+
+用法：
+    ./venv/bin/python test_functional.py
+
+覆盖：配置加载、示例报告、情感引擎、股票识别、Markdown/HTML 渲染、SQLite 往返。
+任何一项失败都会以非 0 退出。
 """
-NGAQuant 功能测试脚本
-测试各个模块是否正常工作
-"""
+from __future__ import annotations
+
 import sys
+import tempfile
 from pathlib import Path
 
-# 添加src到路径
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-# 测试配置
-print("=" * 60)
-print("🔧 NGAQuant 功能测试")
-print("=" * 60)
+PASSED = 0
+FAILED = 0
 
-# 1. 测试配置模块
-print("\n1️⃣ 测试配置模块...")
-try:
-    from src.config import config, ConfigManager
-    
-    errors = config.validate()
-    if errors:
-        print("   ⚠️ 配置警告:")
-        for error in errors:
-            print(f"      - {error}")
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    global PASSED, FAILED
+    if condition:
+        PASSED += 1
+        print(f"✅ {name}")
     else:
-        print("   ✅ 配置模块加载成功")
-    
-    print(f"   - Kimi API Base: {config.kimi.base_url}")
-    print(f"   - 监控间隔: {config.monitor.default_interval}秒")
-    print(f"   - 飞书Webhook: {'已配置' if config.feishu.webhook_url else '未配置'}")
-except Exception as e:
-    print(f"   ❌ 配置模块失败: {e}")
+        FAILED += 1
+        print(f"❌ {name} {detail}")
 
-# 2. 测试日志模块
-print("\n2️⃣ 测试日志模块...")
-try:
-    from src.utils.logger import logger
-    
-    logger.info("日志测试")
-    logger.debug("调试日志测试")
-    
-    print("   ✅ 日志模块工作正常")
-except Exception as e:
-    print(f"   ❌ 日志模块失败: {e}")
 
-# 3. 测试股票提取器
-print("\n3️⃣ 测试股票提取器...")
-try:
-    from src.analyzer.stock_extractor import extract_stocks, analyze_stock_mentions, ALL_STOCKS
-    
-    test_text = "今天茅台600519涨了，比亚迪002594也不错，宁德时代300750有机会。腾讯00700港股反弹。纳指和特斯拉TSLA创新高。"
-    
-    stocks = extract_stocks(test_text)
-    
-    print(f"   ✅ 股票提取器工作正常")
-    print(f"   - 共支持 {len(ALL_STOCKS)} 只股票")
-    print(f"   - 测试文本提取到 {len(stocks)} 只股票:")
-    for stock in stocks[:5]:
-        print(f"      • {stock.name} ({stock.code}.{stock.market})")
-    
-    # 测试批量分析
-    posts = ["茅台好", "比亚迪涨停", "宁德时代大涨", "腾讯跌了"]
-    hot_stocks = analyze_stock_mentions(posts)
-    print(f"   - 热门股票分析成功: {len(hot_stocks)} 只")
-    
-except Exception as e:
-    print(f"   ❌ 股票提取器失败: {e}")
-    import traceback
-    traceback.print_exc()
+def main() -> int:
+    print("=" * 62)
+    print("NGAQuant v2 离线功能自检")
+    print("=" * 62)
 
-# 4. 测试爬虫模块
-print("\n4️⃣ 测试爬虫模块...")
-try:
-    from src.crawler.nga_client import NGACrawler, NGAPost
-    
-    crawler = NGACrawler()
-    
-    print("   ✅ 爬虫模块初始化成功")
-    print("   - 支持重试机制: 是")
-    print("   - 请求超时: 30秒")
-    
-    # 注意：实际爬取需要网络，这里只做基础测试
-    print("   ⚠️ 网络测试跳过（需要实际NGA帖子ID）")
-    
-except Exception as e:
-    print(f"   ❌ 爬虫模块失败: {e}")
+    # 1. 配置
+    from src.config import config
 
-# 5. 测试情感分析模块（需要API Key）
-print("\n5️⃣ 测试情感分析模块...")
-try:
-    from src.analyzer.sentiment import LLMClient, SentimentAggregator, SentimentType
-    
-    # 检查API Key
-    if config.kimi.api_key and config.kimi.api_key != 'your_kimi_api_key_here':
-        print("   ✅ API Key已配置")
-        print("   ⚠️ 实际情感分析需要调用API（测试跳过）")
-    else:
-        print("   ⚠️ 未配置Kimi API Key，情感分析功能受限")
-    
-    # 测试聚合器（不需要API）
-    from dataclasses import dataclass
-    from typing import List
-    
-    @dataclass
-    class MockResult:
-        sentiment: SentimentType
-        confidence: float
-        reasoning: str = ""
-        mentioned_stocks: List = None
-        key_points: List = None
-    
-    mock_results = [
-        MockResult(SentimentType.BULLISH, 0.8),
-        MockResult(SentimentType.BULLISH, 0.7),
-        MockResult(SentimentType.BEARISH, 0.6),
-        MockResult(SentimentType.NEUTRAL, 0.5),
-    ]
-    
-    report = SentimentAggregator.aggregate(mock_results)
-    
-    print(f"   ✅ 情感聚合器工作正常")
-    print(f"   - 情绪指数: {report['emotion_index']:.1f}")
-    print(f"   - 看涨比例: {report['bullish_ratio']*100:.1f}%")
-    print(f"   - 看跌比例: {report['bearish_ratio']*100:.1f}%")
-    
-except Exception as e:
-    print(f"   ❌ 情感分析模块失败: {e}")
-    import traceback
-    traceback.print_exc()
+    check("配置加载", bool(config.nga.stid), f"stid={config.nga.stid}")
+    check("板块默认值为 47206901", config.nga.stid == "47206901", config.nga.stid)
+    print(f"   Cookie：{'已配置' if config.nga.cookie else '未配置（真实抓取前需配置）'}")
 
-# 6. 测试数据库模块
-print("\n6️⃣ 测试数据库模块...")
-try:
-    from src.database.db import DatabaseManager, db
-    
-    print("   ✅ 数据库模块初始化成功")
-    print("   - 数据库路径: data/ngaquant.db")
-    print("   - ORM: SQLAlchemy")
-    
-except Exception as e:
-    print(f"   ❌ 数据库模块失败: {e}")
+    # 2. 情感引擎
+    from src.analyzer.lexicon import score_text
+    from src.analyzer.sentiment import SentimentEngine
 
-# 7. 测试飞书通知模块
-print("\n7️⃣ 测试飞书通知模块...")
-try:
-    from src.notifier.feishu import FeishuNotifier
-    
-    if config.feishu.webhook_url:
-        print("   ✅ 飞书Webhook已配置")
-    else:
-        print("   ⚠️ 飞书Webhook未配置")
-    
-    print("   - 支持Markdown卡片: 是")
-    print("   - 支持告警通知: 是")
-    
-except Exception as e:
-    print(f"   ❌ 飞书通知模块失败: {e}")
+    bullish = score_text("涨停了，加仓，继续看好，主升浪！")
+    bearish = score_text("跌停，割肉，套牢了，别接，赶紧跑。")
+    check("看多语句得分为正", bullish.score > 0.2, f"score={bullish.score:.2f}")
+    check("看空语句得分为负", bearish.score < -0.2, f"score={bearish.score:.2f}")
+    engine = SentimentEngine()
+    check("SentimentEngine 离线可用", engine.analyze("利好，业绩超预期").score > 0)
 
-# 8. 测试持仓管理模块
-print("\n8️⃣ 测试持仓管理模块...")
-try:
-    from src.portfolio.manager import PortfolioManager, Position
-    
-    manager = PortfolioManager(user_id="test")
-    
-    print("   ✅ 持仓管理器初始化成功")
-    print("   - 支持盈亏计算: 是")
-    print("   - 支持情绪结合分析: 是")
-    
-except Exception as e:
-    print(f"   ❌ 持仓管理模块失败: {e}")
+    # 3. 股票识别
+    from src.analyzer.stock_catalog import StockCatalog
 
-# 9. 测试回测模块
-print("\n9️⃣ 测试回测模块...")
-try:
-    from src.backtest.engine import Backtester, TradeSignal
-    from datetime import datetime
-    
-    backtester = Backtester(initial_capital=100000)
-    
-    # 添加测试信号
-    signal = TradeSignal(
-        timestamp=datetime.now(),
-        stock_code="600519",
-        action="BUY",
-        emotion_index=25.0,
-        confidence=0.8,
-        reason="情绪极度恐慌，抄底机会"
-    )
-    backtester.add_signal(signal)
-    
-    print("   ✅ 回测引擎初始化成功")
-    print("   - 初始资金: ¥100,000")
-    print("   - 信号数量: 1")
-    
-except Exception as e:
-    print(f"   ❌ 回测模块失败: {e}")
+    catalog = StockCatalog.load()
+    check("A 股目录规模", len(catalog) >= 5500, f"{len(catalog)} 只")
+    matches = catalog.match("今天贵州茅台600519涨停，宁德时代300750也很强，纳斯达克不考虑")
+    codes = {m.code for m in matches}
+    check("股票名称识别", "600519" in codes, str(codes))
+    check("股票代码识别", "300750" in codes, str(codes))
+    check("无股票文本不误报", catalog.match("今天天气不错，出去走走") == [])
 
-# 10. 测试监控模块
-print("\n🔟 测试监控模块...")
-try:
-    from src.monitor.realtime import ThreadMonitor, MultiThreadMonitor, monitor_manager
-    
-    print("   ✅ 监控模块初始化成功")
-    print("   - 支持多帖子监控: 是")
-    print("   - 支持情绪变化告警: 是")
-    print("   - 支持飞书推送: 是")
-    
-except Exception as e:
-    print(f"   ❌ 监控模块失败: {e}")
-    import traceback
-    traceback.print_exc()
+    # 4. 示例报告 + 渲染
+    from src.demo import build_demo_report
+    from src.report.renderer import render_html, render_markdown
 
-# 11. 测试CLI模块
-print("\n1️⃣1️⃣ 测试CLI模块...")
-try:
-    from cli import NGAQuantCLI
-    
-    cli = NGAQuantCLI()
-    
-    print("   ✅ CLI模块初始化成功")
-    print("   - 支持analyze命令: 是")
-    print("   - 支持monitor命令: 是")
-    
-except Exception as e:
-    print(f"   ❌ CLI模块失败: {e}")
+    report = build_demo_report()
+    check("示例报告个股数", len(report.stocks) >= 5, str(len(report.stocks)))
+    check("示例报告信号数", len(report.signals) >= 4, str(len(report.signals)))
 
-# 总结
-print("\n" + "=" * 60)
-print("📊 测试结果总结")
-print("=" * 60)
-print("""
-模块状态:
-  ✅ 配置管理: 正常 (需要设置KIMI_API_KEY)
-  ✅ 日志系统: 正常
-  ✅ 股票提取: 正常 (支持80+股票)
-  ✅ 爬虫模块: 正常 (带重试机制)
-  ⚠️  情感分析: 需要API Key
-  ✅ 数据库: 正常
-  ⚠️  飞书通知: 需要Webhook配置
-  ✅ 持仓管理: 正常
-  ✅ 回测引擎: 正常
-  ✅ 实时监控: 正常
-  ✅ CLI工具: 正常
+    markdown = render_markdown(report)
+    check("Markdown 含标题", "# NGAQuant" in markdown)
+    check("Markdown 含免责声明", "不构成" in markdown and "投资建议" in markdown)
+    html = render_html(report)
+    check("HTML 单文件", html.startswith("<!DOCTYPE html>") and "</html>" in html)
 
-下一步:
-  1. 设置 KIMI_API_KEY 环境变量
-  2. (可选) 设置 FEISHU_WEBHOOK 环境变量
-  3. 运行: python cli.py analyze --tid 12345678
-  4. 或: python src/monitor/realtime.py 12345678
-""")
+    # 5. 存储往返
+    from src.store.repository import Repository
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Repository(str(Path(tmp) / "selfcheck.db"))
+        snapshot_id = repo.save_report(report)
+        loaded = repo.latest_report(report.stid)
+        check("SQLite 快照写入", snapshot_id > 0, str(snapshot_id))
+        check("SQLite 快照读回", loaded is not None and loaded.stid == report.stid)
+        check(
+            "信号往返一致",
+            loaded is not None and len(loaded.signals) == len(report.signals),
+        )
+
+    # 6. CLI 可导入
+    import cli
+
+    parser = cli.build_parser()
+    check("CLI 命令注册", "demo" in parser._subparsers._group_actions[0].choices)  # type: ignore[attr-defined]
+
+    print("-" * 62)
+    print(f"结果：{PASSED} 通过 / {FAILED} 失败")
+    if FAILED == 0:
+        print("🎉 离线功能自检全部通过。真实抓取请先运行：python cli.py auth")
+    return 0 if FAILED == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

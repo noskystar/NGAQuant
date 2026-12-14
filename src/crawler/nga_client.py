@@ -1,304 +1,1066 @@
 """
-NGA论坛爬虫模块 - 用于抓取大时代板块帖子
+NGA 论坛爬虫（v2）
+==================
+
+支持：
+    * 板块主题列表：``thread.php?stid=47206901``（大时代新板块）
+    * 主题帖楼层：``read.php?tid=...``
+    * JSON 接口（``&__output=11``）优先，HTML 自动回退
+    * 登录校验与可操作的鉴权错误
+    * 限速、重试、增量抓取、原始响应落盘
+
+NGA 对游客返回 ``403 + ERROR:15``，因此 Cookie 是硬性前提。Cookie 内容
+**不会**写入日志或异常信息。
+
+用法::
+
+    crawler = NGACrawler(cookie="ngaPassportUid=...; ngaPassportCid=...")
+    ok, msg = crawler.check_login()
+    threads = crawler.get_thread_list("47206901")
+    posts = crawler.get_full_thread(threads[0].tid, max_pages=3)
 """
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import requests
 from bs4 import BeautifulSoup
-import time
-import re
-from typing import List, Dict, Optional
-from dataclasses import dataclass
-from datetime import datetime, timedelta
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+from src.config import DEFAULT_BASE_URL, LOG_DIR, config
+from src.contracts import PostData, ThreadInfo
 from src.utils.logger import logger
-from src.config import config
 
 
-@dataclass
-class NGAPost:
-    """NGA帖子数据模型"""
-    post_id: str
-    author: str
-    author_uid: str
-    content: str
-    timestamp: datetime
-    floor: int
-    is_main_post: bool = False
+# ============================================================
+# 异常
+# ============================================================
+class NGAError(Exception):
+    """NGA 爬虫基础异常。"""
 
+
+class NGAAuthError(NGAError):
+    """未登录 / Cookie 失效 / 无权限访问。"""
+
+
+class NGAParseError(NGAError):
+    """页面结构变化，无法解析。"""
+
+
+# ============================================================
+# 兼容旧代码：NGAPost
+# ============================================================
+class NGAPost(PostData):
+    """旧版帖子模型（保持 7 个位置参数可用）。"""
+
+    def __init__(
+        self,
+        post_id: str,
+        author: str = "",
+        author_uid: str = "",
+        content: str = "",
+        timestamp: Optional[datetime] = None,
+        floor: int = 0,
+        is_main_post: bool = False,
+        tid: str = "",
+        likes: int = 0,
+        ) -> None:
+        super().__init__(
+            post_id=str(post_id),
+            tid=str(tid),
+            floor=int(floor or 0),
+            author=author or "",
+            author_uid=str(author_uid or ""),
+            content=content or "",
+            timestamp=timestamp,
+            is_main_post=bool(is_main_post),
+            likes=int(likes or 0),
+        )
+
+
+# ============================================================
+# 工具函数
+# ============================================================
+_AUTH_MARKERS = (
+    "ERROR:15",
+    "访客不能直接访问",
+    "未登录",
+    "请先登录",
+    "权限不足",
+)
+
+_NON_TITLE_TEXTS = {
+    "回复", "引用", "举报", "编辑", "只看", "倒序", "收藏", "首页", "上一页", "下一页",
+    "尾页", "登录", "注册", "刷新", "更多", "返回", "发帖", "新帖", "版块",
+}
+
+_TIME_PATTERNS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+)
+
+
+def _decode_response(response: requests.Response) -> str:
+    """尽量正确地把 NGA 的 GBK/UTF-8 响应解码成文本。"""
+    raw = response.content or b""
+    if not raw:
+        return ""
+
+    header_enc = ""
+    try:
+        header_enc = (response.encoding or "").lower()
+    except Exception:  # pragma: no cover - 防御性
+        header_enc = ""
+    if header_enc in {"iso-8859-1", "latin-1", "ascii"}:
+        header_enc = ""
+
+    candidates: List[str] = []
+    if header_enc and header_enc not in {"utf-8", "gbk", "gb2312", "gb18030"}:
+        candidates.append(header_enc)
+    candidates.extend(["utf-8", "gb18030"])
+
+    for enc in candidates:
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_datetime(value: Any) -> Optional[datetime]:
+    """解析 NGA 的各种时间表示：unix 秒/毫秒、字符串、相对时间。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts <= 0:
+            return None
+        if ts > 1e12:  # 毫秒
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return _parse_datetime(int(text))
+
+    # 相对时间：刚刚 / 3分钟前 / 2小时前 / 昨天 12:30
+    now = datetime.now()
+    m = re.match(r"^(\d+)\s*(秒|分钟|小时|天)前$", text)
+    if m:
+        amount, unit = int(m.group(1)), m.group(2)
+        return now - timedelta(
+            seconds=amount * {"秒": 1, "分钟": 60, "小时": 3600, "天": 86400}[unit]
+        )
+    if text.startswith("刚刚"):
+        return now
+    if text.startswith("昨天"):
+        tail = text.replace("昨天", "").strip()
+        base = now - timedelta(days=1)
+        for fmt in ("%H:%M", "%H:%M:%S"):
+            try:
+                t = datetime.strptime(tail, fmt)
+                return base.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
+            except ValueError:
+                continue
+        return base
+
+    # 无年份的 "12-31 15:00"：显式补当前年，避免 Python 3.15 的歧义行为
+    m = re.match(r"^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$", text)
+    if m:
+        month, day, hour, minute, second = m.groups()
+        try:
+            return datetime(now.year, int(month), int(day), int(hour), int(minute), int(second or 0))
+        except ValueError:
+            return None
+
+    for fmt in _TIME_PATTERNS:
+        try:
+            return datetime.strptime(text[: len(now.strftime(fmt))], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _strip_bbcode(text: str) -> str:
+    """清理 NGA BBCode / HTML，保留可读正文。"""
+    if not text:
+        return ""
+    text = str(text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"(?is)<script.*?</script>", " ", text)
+    text = re.sub(r"(?is)<style.*?</style>", " ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</p\s*>", "\n", text)
+    text = re.sub(r"(?s)\[quote\].*?\[/quote\]", " ", text)
+    text = re.sub(r"(?i)Reply to Post by\s*\([^)]*\)", " ", text)
+    text = re.sub(r"(?i)Reply to Post by[^\n]*", " ", text)
+    text = re.sub(r"(?s)\[pid=[^\]]*\].*?\[/pid\]", " ", text)
+    text = re.sub(r"(?s)\[uid=[^\]]*\].*?\[/uid\]", " ", text)
+    text = re.sub(r"(?s)\[img\].*?\[/img\]", " ", text)
+    text = re.sub(r"(?s)\[url=[^\]]*\](.*?)\[/url\]", r"\1", text)
+    text = re.sub(r"(?s)\[url\](.*?)\[/url\]", r"\1", text)
+    text = re.sub(r"\[(?:b|i|u|del|h|size|color|font|align|list|\*|tid|pid|uid|quote|code|collapse)[^\]]*\]", " ", text)
+    text = re.sub(r"\[/?(?:b|i|u|del|h|size|color|font|align|list|tid|pid|uid|quote|code|collapse)\]", " ", text)
+    text = re.sub(r"\[s:[^\]]+\]", " ", text)          # NGA 表情
+    text = re.sub(r"\[[a-zA-Z]+:?[^\]]{0,30}\]", " ", text)
+    text = BeautifulSoup(text, "html.parser").get_text(" ")
+    text = text.replace("\xa0", " ").replace("\u3000", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text)
+    return text.strip()
+
+
+def _clean_title(text: str) -> str:
+    title = _strip_bbcode(text)
+    title = re.sub(r"\s+", " ", title).strip()
+    return title
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or value == "":
+            return default
+        if isinstance(value, (int, float)):
+            return int(value)
+        digits = re.sub(r"[^\d-]", "", str(value))
+        return int(digits) if digits and digits != "-" else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_uid(cookie: str) -> str:
+    m = re.search(r"ngaPassportUid=(\d+)", cookie or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:^|;\s*)uid=(\d+)", cookie or "")
+    return m.group(1) if m else ""
+
+
+def _is_auth_failure(text: str) -> bool:
+    if not text:
+        return False
+    head = text[:6000]
+    if "(ERROR:15" in head or "ERROR:15" in head:
+        return True
+    if "访客不能直接访问" in head:
+        return True
+    if re.search(r"\(ERROR:\s*1\)", head) or "未登录" in head[:2000]:
+        return True
+    return False
+
+
+# ============================================================
+# 爬虫
+# ============================================================
 class NGACrawler:
-    """NGA爬虫客户端"""
-    
-    BASE_URL = "https://bbs.nga.cn"
-    
-    def __init__(self, cookie: Optional[str] = None):
-        self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        })
-        if cookie:
-            self.session.headers['Cookie'] = cookie
-    
+    """NGA 爬虫客户端。"""
+
+    BASE_URL = DEFAULT_BASE_URL
+    POSTS_PER_PAGE = 20
+
+    def __init__(
+        self,
+        cookie: Optional[str] = None,
+        request_delay: Optional[float] = None,
+        timeout: Optional[int] = None,
+        base_url: Optional[str] = None,
+        session: Optional[requests.Session] = None,
+    ) -> None:
+        self.cookie = (cookie if cookie is not None else config.nga.cookie) or ""
+        self.base_url = (base_url or config.nga.base_url or self.BASE_URL).rstrip("/")
+        self.request_delay = float(config.nga.request_delay if request_delay is None else request_delay)
+        self.timeout = int(config.nga.timeout if timeout is None else timeout)
+
+        self.session = session or requests.Session()
+        self.session.headers.update(
+            {
+                "User-Agent": config.nga.user_agent,
+                "Accept": "text/html,application/json,application/xhtml+xml,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
+                "Referer": f"{self.base_url}/thread.php?stid={config.nga.stid}",
+                "Connection": "keep-alive",
+            }
+        )
+        if self.cookie:
+            self.session.headers["Cookie"] = self.cookie
+
+        self._last_request_at = 0.0
+        self._auth_failed = False
+        self._page_cache: Dict[str, int] = {}
+        self._dump_count = 0
+
+    # ---------------- HTTP ----------------
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
         retry=retry_if_exception_type((requests.RequestException, ConnectionError)),
-        reraise=True
+        reraise=True,
     )
-    def _fetch_page(self, url: str) -> requests.Response:
-        """获取页面内容（带重试）"""
-        response = self.session.get(url, timeout=config.nga.timeout)
-        response.encoding = 'GB18030'
+    def _http_get(self, url: str) -> requests.Response:
+        self._throttle()
+        logger.debug(f"GET {url}")
+        response = self.session.get(url, timeout=self.timeout)
+        self._last_request_at = time.monotonic()
         return response
-    
-    def get_thread(self, tid: str, page: int = 1) -> List[NGAPost]:
-        """
-        获取帖子内容
-        
-        Args:
-            tid: 帖子ID
-            page: 页码
-            
-        Returns:
-            帖子列表
-        """
-        url = f"{self.BASE_URL}/read.php?tid={tid}&page={page}"
-        
+
+    def _throttle(self) -> None:
+        if self.request_delay <= 0:
+            return
+        elapsed = time.monotonic() - self._last_request_at
+        wait = self.request_delay - elapsed + random.uniform(0, 0.4)
+        if wait > 0:
+            time.sleep(wait)
+
+    def _request(self, url: str) -> str:
+        """请求并解码；识别登录失效。"""
+        if self._auth_failed:
+            raise NGAAuthError(
+                "NGA 登录状态无效（本轮已失败过）。请更新 Cookie 后重新运行：python cli.py auth"
+            )
+        if not self.cookie:
+            raise NGAAuthError(
+                "未配置 NGA Cookie，游客无法访问论坛（返回 ERROR:15）。\n"
+                "获取方法：见 docs/COOKIE_SETUP.md，或执行 python cli.py auth --help。"
+            )
+
+        response = self._http_get(url)
+        text = _decode_response(response)
+
+        if response.status_code in (401, 403) or _is_auth_failure(text):
+            self._auth_failed = True
+            raise NGAAuthError(
+                f"NGA 拒绝访问（HTTP {response.status_code}，游客/登录失效）。\n"
+                "请重新登录 NGA 并复制 Cookie（需包含 ngaPassportUid 和 ngaPassportCid）：\n"
+                "  python cli.py auth --cookie 'ngaPassportUid=...; ngaPassportCid=...'\n"
+                "详见 docs/COOKIE_SETUP.md。"
+            )
+        if response.status_code >= 400:
+            raise NGAError(f"HTTP {response.status_code}: {url}")
+        return text
+
+    # ---------------- 鉴权 ----------------
+    def check_login(self) -> Tuple[bool, str]:
+        """校验 Cookie 是否可访问板块。返回 (是否成功, 说明)。"""
+        if not self.cookie:
+            return False, (
+                "未配置 Cookie。NGA 已禁止游客访问，请先获取登录 Cookie：\n"
+                "  1) 浏览器登录 bbs.nga.cn\n"
+                "  2) 开发者工具 → Network → 任意请求 → 复制 Cookie 头\n"
+                "  3) python cli.py auth --cookie '粘贴内容'\n"
+                "   或写入 data/nga_cookie.txt（详见 docs/COOKIE_SETUP.md）"
+            )
+        stid = config.nga.stid
+        url = f"{self.base_url}/thread.php?stid={stid}"
         try:
-            response = self._fetch_page(url)
-            
-            if response.status_code != 200:
-                logger.warning(f"请求失败: {response.status_code} for tid={tid}, page={page}")
-                return []
-            
-            # 检查是否需要登录
-            if "登陆" in response.text or "登录" in response.text or "权限不足" in response.text:
-                logger.warning(f"帖子 {tid} 可能需要登录才能访问")
-            
-            return self._parse_posts(response.text, tid)
-            
-        except Exception as e:
-            logger.error(f"爬取失败 tid={tid}, page={page}: {e}")
-            return []
-    
-    def _parse_posts(self, html: str, tid: str) -> List[NGAPost]:
-        """解析帖子HTML"""
-        soup = BeautifulSoup(html, 'html.parser')
-        posts = []
-        
-        # 只选择 .postbox（每个帖子是一个 table.postbox）
-        post_elements = soup.select('table.postbox')
-        
-        # 如果没找到，尝试备选选择器
-        if not post_elements:
-            post_elements = soup.select('.forumbox')
-        
-        logger.debug(f"找到 {len(post_elements)} 个帖子元素")
-        
-        for element in post_elements:
+            text = self._request(url)
+        except NGAAuthError as exc:
+            return False, str(exc)
+        except NGAError as exc:
+            return False, f"访问失败：{exc}"
+
+        if _is_auth_failure(text):
+            return False, "Cookie 无效或已过期（页面仍要求登录）。"
+        # 成功标志：出现主题帖链接，或存在页面框架
+        if re.search(r"read\.php\?tid=\d+", text) or "thread.php" in text:
+            uid = _extract_uid(self.cookie)
+            return True, f"登录有效{f'（uid={uid}）' if uid else ''}，可访问 stid={stid}。"
+        return False, "响应内容不像板块页面，可能被风控拦截；请稍后重试或更换 Cookie。"
+
+    # ---------------- JSON 解析 ----------------
+    @staticmethod
+    def _load_json(text: str) -> Optional[dict]:
+        """从响应中提取 JSON 对象。兼容 window.xxx= 包装。"""
+        if not text:
+            return None
+        stripped = text.strip()
+        if not stripped.startswith("{") and "=" in stripped[:80]:
+            stripped = stripped.split("=", 1)[1].strip().rstrip(";")
+        try:
+            data = json.loads(stripped)
+            return data if isinstance(data, dict) else None
+        except (json.JSONDecodeError, ValueError):
+            pass
+        start, end = stripped.find("{"), stripped.rfind("}")
+        if start >= 0 and end > start:
             try:
-                # 从 row id 提取实际楼层号
-                row_elem = element.select_one('tr.postrow')
-                row_id = row_elem.get('id', '') if row_elem else ''
-                floor_match = re.search(r'row(\d+)$', row_id)
-                floor = int(floor_match.group(1)) + 1 if floor_match else 0
-                
-                # 提取作者 - NGA用户名由JS渲染，优先取uid作为标识
-                author_elem = element.select_one('a.author')
-                if author_elem:
-                    author = author_elem.get('href', '')
-                    uid_match = re.search(r'uid=(\d+)', author)
-                    author = f"uid-{uid_match.group(1)}" if uid_match else author_elem.get_text(strip=True) or f"用户{floor}"
-                else:
-                    author = f"用户{floor}"
-                
-                # 提取内容 - 每个 postbox 里的 .c2 单元格
-                content_elem = element.select_one('.c2')
-                if not content_elem:
-                    content_elem = element.select_one('.postcontent, .txtstyle')
-                content = content_elem.get_text('\n', strip=True) if content_elem else ""
-                
-                # 清理内容
-                content = re.sub(r'\[[^\]]+\]', '', content)  # 去除 [s:ac:xxx] 等NGA标签
-                content = re.sub(r'\[url\].*?\[/url\]', '', content, flags=re.DOTALL)  # 去除URL标签
-                content = re.sub(r'\[quote\].*?\[/quote\]', '', content, flags=re.DOTALL)  # 去除引用
-                content = re.sub(r'\[tid=.*?\[/tid\]', '', content)  # 去除引用楼层标签
-                content = re.sub(r'\[b\].*?\[/b\]', '', content)  # 去除加粗标签
-                content = re.sub(r'\n+', '\n', content)  # 合并多余换行
-                content = content.strip()
-                
-                # 去除开头的时间戳（如 "2026-01-12 09:05\n"）
-                content = re.sub(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}\s*', '', content)
-                
-                # 跳过太短的内容（可能是引用楼层或空楼层）
-                if len(content) < 3:
-                    continue
-                
-                # 提取时间 - 从 .c2 内容的开头提取时间戳
-                timestamp = datetime.now()
-                if content_elem:
-                    raw_text = content_elem.get_text()
-                    time_match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', raw_text)
-                    if time_match:
-                        timestamp = self._parse_time(time_match.group(1))
-                
-                # 提取UID - 从 a.author 的 href 中提取
-                author_uid = "0"
-                if author_elem:
-                    href = author_elem.get('href', '')
-                    uid_m = re.search(r'uid=(\d+)', href)
-                    if uid_m:
-                        author_uid = uid_m.group(1)
-                        author = f"uid-{author_uid}"
-                
-                post = NGAPost(
-                    post_id=f"{tid}_{floor}",
-                    author=author,
-                    author_uid=author_uid,
-                    content=content,
-                    timestamp=timestamp,
-                    floor=floor,
-                    is_main_post=(floor == 1)
-                )
-                posts.append(post)
-                
-            except Exception as e:
-                logger.warning(f"解析第 {floor} 个帖子失败: {e}")
-                continue
-        
-        return posts
-    
-    def _parse_time(self, time_str: str) -> Optional[datetime]:
-        """解析时间字符串。解析失败返回 None（避免 datetime.now() 导致 max_hours 过滤失效）"""
-        # NGA时间格式: 2024-01-15 14:30:00 或 2024-01-15 14:30
-        time_str = time_str.strip()
-        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M'):
-            try:
-                return datetime.strptime(time_str, fmt)
-            except ValueError:
-                pass
+                data = json.loads(stripped[start : end + 1])
+                return data if isinstance(data, dict) else None
+            except (json.JSONDecodeError, ValueError):
+                return None
         return None
-    
-    def get_total_pages(self, tid: str) -> int:
-        """获取帖子总页数"""
-        url = f"{self.BASE_URL}/read.php?tid={tid}"
 
-        try:
-            response = self._fetch_page(url)
-            html = response.text
+    @staticmethod
+    def _json_table(data: dict, prefer: Optional[str] = None) -> List[Tuple[str, dict]]:
+        """从 NGA JSON 中抽出表格行，统一成 ``[(key, row_dict)]``。
 
-            # 方法1: 从 JavaScript __PAGE 变量中提取（如 __PAGE = {0:..., 1:4031, 2:1, 3:20}）
-            page_match = re.search(r'__PAGE\s*=\s*\{[^}]*1:(\d+)', html)
-            if page_match:
-                total = int(page_match.group(1))
-                if total > 1:
-                    return total
-
-            # 方法2: 从URL中直接提取最大页码
-            pages_in_url = re.findall(r'[?&]page=(\d+)', html)
-            if pages_in_url:
-                return max(int(p) for p in pages_in_url)
-
-            # 方法3: 从分页文本中找 "下一页(N)"
-            next_pages = re.findall(r'下一页\((\d+)\)', html)
-            if next_pages:
-                return max(int(p) for p in next_pages)
-
-            return 1
-
-        except Exception as e:
-            logger.error(f"获取页数失败 tid={tid}: {e}")
-            return 1
-    def get_full_thread(self, tid: str, max_pages: Optional[int] = None, max_hours: int = 0) -> List[NGAPost]:
+        NGA 的两类接口结构不同：
+            * ``thread.php``：主题列表在 ``data.__T``（list）
+            * ``read.php``：楼层在 ``data.__R``（list），``data.__T`` 是主题元信息
+        因此调用方需要显式指定 ``prefer``，避免把元信息当成楼层。
         """
-        获取完整帖子（从最新页开始倒序爬取）
+        root = data.get("__R") or data.get("data") or data
+        if not isinstance(root, dict):
+            return []
 
-        Args:
-            tid: 帖子ID
-            max_pages: 最大页数限制（从最后一页往前数）
-            max_hours: 只分析近 max_hours 内的回复，0 表示不过滤
+        keys: List[str] = []
+        if prefer:
+            keys.append(prefer)
+        keys.extend(["__R", "__T", "__t", "rows", "list", "data"])
 
-        Returns:
-            所有帖子列表（按楼层号升序排列，越新的在后面）
-        """
-        total_pages = self.get_total_pages(tid)
+        table = None
+        for key in keys:
+            value = root.get(key)
+            if value:
+                table = value
+                break
+        if table is None:
+            return []
 
-        # 计算爬取范围：从最后一页往前取 max_pages 页
-        start_page = total_pages
-        end_page = 1
-        if max_pages and max_pages > 0:
-            end_page = max(1, total_pages - max_pages + 1)
+        schema = root.get("__ROWS") or root.get("__row") or root.get("schema")
 
-        all_posts = []
-        cutoff_time = None
-        if max_hours > 0:
-            from datetime import timezone
-            cutoff_time = datetime.now(timezone.utc) - timedelta(hours=max_hours)
+        rows: List[Tuple[str, dict]] = []
+        if isinstance(table, dict):
+            for key, value in table.items():
+                if isinstance(value, dict):
+                    row = dict(value)
+                elif isinstance(value, list):
+                    row = {str(i): v for i, v in enumerate(value)}
+                else:
+                    continue
+                rows.append((str(key), row))
+        elif isinstance(table, list):
+            for value in table:
+                if isinstance(value, dict):
+                    rows.append(("", dict(value)))
+                elif isinstance(value, list):
+                    rows.append(("", {str(i): v for i, v in enumerate(value)}))
+        # numeric-key 映射回字段名
+        if schema and isinstance(schema, (list, tuple)):
+            remapped = []
+            for key, row in rows:
+                if row and all(str(k).isdigit() for k in row.keys()):
+                    mapped = {}
+                    for idx, field in enumerate(schema):
+                        if str(idx) in row:
+                            mapped[str(field)] = row[str(idx)]
+                    remapped.append((key, mapped or row))
+                else:
+                    remapped.append((key, row))
+            rows = remapped
+        return rows
 
-        print(f"帖子共 {total_pages} 页，从第 {start_page} 页倒序爬取至第 {end_page} 页...")
+    @staticmethod
+    def _row_value(row: Dict[str, Any], names: Sequence[str]) -> Any:
+        for name in names:
+            if name in row:
+                value = row[name]
+                if value is not None and value != "":
+                    return value
+        return None
 
-        for page in range(start_page, end_page - 1, -1):
-            logger.info(f"爬取第 {page}/{total_pages} 页...")
-            posts = self.get_thread(tid, page)
+    # ---------------- 主题列表 ----------------
+    def get_thread_list(self, stid: Optional[str] = None, page: int = 1) -> List[ThreadInfo]:
+        """获取板块主题列表（单页）。"""
+        stid = str(stid or config.nga.stid)
+        json_url = f"{self.base_url}/thread.php?stid={stid}&page={page}&__output=11"
+        html_url = f"{self.base_url}/thread.php?stid={stid}&page={page}"
+        text = self._request(json_url)
 
-            all_posts.extend(posts)
+        threads = self._parse_thread_list_json(text, stid)
+        if not threads:
+            logger.debug(f"主题列表 JSON 为空，回退 HTML stid={stid} page={page}")
+            html = self._request(html_url)
+            threads = self._parse_thread_list_html(html, stid)
+            if not threads:
+                text = html
+        if not threads:
+            self._dump(text, f"thread_list_{stid}_{page}")
+            raise NGAParseError(
+                f"无法解析板块列表（stid={stid}, page={page}），页面结构可能变化。"
+                "已保存原始响应到 logs/，请反馈或改用 --dump 调试。"
+            )
 
-            # Early-break: 用该页最新帖子（楼层号最大）判断整页是否已超时
-            if cutoff_time and posts:
-                latest_post = max(posts, key=lambda p: p.floor)
-                if latest_post.timestamp is not None and latest_post.timestamp.timestamp() < cutoff_time.timestamp():
-                    print(f"第 {page} 页最新帖子已早于 {max_hours}h，停止爬取")
+        # 去重 + 按最后回复时间倒序
+        unique: Dict[str, ThreadInfo] = {}
+        for thread in threads:
+            if thread.tid not in unique:
+                unique[thread.tid] = thread
+        result = list(unique.values())
+        result.sort(key=lambda t: t.last_post_at or datetime.min, reverse=True)
+        return result
+
+    def _parse_thread_list_json(self, text: str, stid: str) -> List[ThreadInfo]:
+        data = self._load_json(text)
+        if not data:
+            return []
+        rows = self._json_table(data, prefer="__T")
+        if not rows:
+            return []
+
+        result: List[ThreadInfo] = []
+        for key, row in rows:
+            tid = self._row_value(row, ("tid", "threadid", "id", "0"))
+            subject = self._row_value(row, ("subject", "title", "name", "1"))
+            if not tid or not subject:
+                # key 有时就是 tid
+                if not tid and str(key).isdigit():
+                    tid = key
+                else:
+                    continue
+            if isinstance(tid, (list, dict)):
+                continue
+            tid_str = str(tid)
+            if not tid_str.isdigit() or tid_str == str(stid):
+                continue
+            title = _clean_title(str(subject))
+            if len(title) < 2:
+                continue
+            author = self._row_value(row, ("author", "username", "authorname", "poster", "2")) or ""
+            author_uid = self._row_value(row, ("authorid", "uid", "author_id", "3")) or ""
+            replies = _safe_int(self._row_value(row, ("replies", "reply", "replycount", "comments", "4")))
+            last = _parse_datetime(
+                self._row_value(row, ("lastpost", "last_post", "lastpostdate", "lastreply", "5"))
+            )
+            result.append(
+                ThreadInfo(
+                    tid=tid_str,
+                    title=title,
+                    author=str(author),
+                    author_uid=str(author_uid),
+                    reply_count=replies,
+                    last_post_at=last,
+                    stid=stid,
+                    url=f"{self.base_url}/read.php?tid={tid_str}",
+                )
+            )
+        return result
+
+    def _parse_thread_list_html(self, text: str, stid: str) -> List[ThreadInfo]:
+        soup = BeautifulSoup(text, "html.parser")
+        result: List[ThreadInfo] = []
+        seen = set()
+
+        for anchor in soup.select('a[href*="read.php?tid="]'):
+            href = anchor.get("href") or ""
+            match = re.search(r"tid=(\d+)", href)
+            if not match:
+                continue
+            tid = match.group(1)
+            if tid in seen:
+                continue
+            title = _clean_title(anchor.get_text(" ", strip=True))
+            if not title or title in _NON_TITLE_TEXTS or len(title) < 3:
+                continue
+            if re.fullmatch(r"\d+", title):
+                continue
+
+            container = anchor
+            for _ in range(4):
+                parent = container.parent
+                if parent is None:
+                    break
+                container = parent
+                if container.name in {"tr", "li"}:
                     break
 
-            if page > end_page:
-                delay = config.nga.request_delay
-                logger.debug(f"等待 {delay} 秒...")
-                time.sleep(delay)
+            row_text = container.get_text(" ", strip=True) if container else ""
+            author = ""
+            author_uid = ""
+            for author_anchor in container.select('a[href*="uid="]') if container else []:
+                author_uid_match = re.search(r"uid=(\d+)", author_anchor.get("href") or "")
+                if author_uid_match:
+                    author_uid = author_uid_match.group(1)
+                    author = author_anchor.get_text(" ", strip=True) or f"uid-{author_uid}"
+                    break
 
-        # 按时间过滤
-        if max_hours > 0:
-            all_posts = filter_posts_by_hours(all_posts, max_hours)
+            reply_count = 0
+            reply_match = re.search(r"(\d+)\s*(?:条?回复|回復|回复数)", row_text)
+            if reply_match:
+                reply_count = int(reply_match.group(1))
+            else:
+                reply_cell = container.select_one(".replies, .c1, .num") if container else None
+                if reply_cell:
+                    reply_count = _safe_int(reply_cell.get_text(" ", strip=True))
 
-        print(f"共爬取 {len(all_posts)} 条回复（已过滤）")
-        return all_posts
+            last_post = None
+            for pattern in (
+                r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)",
+                r"(\d{4}/\d{1,2}/\d{1,2}\s+\d{1,2}:\d{2})",
+                r"(\d{2}-\d{2}\s+\d{2}:\d{2})",
+            ):
+                time_match = re.search(pattern, row_text)
+                if time_match:
+                    last_post = _parse_datetime(time_match.group(1))
+                    if last_post:
+                        break
 
-# 测试代码
-if __name__ == "__main__":
-    # 测试爬虫
-    crawler = NGACrawler()
-    
-    # 测试帖子ID（替换为实际ID）
-    test_tid = "12345678"
-    
-    posts = crawler.get_thread(test_tid, page=1)
-    
-    for post in posts[:3]:
-        print(f"\n楼层: {post.floor}")
-        print(f"作者: {post.author}")
-        print(f"内容: {post.content[:100]}...")
-        print("-" * 50)
+            seen.add(tid)
+            result.append(
+                ThreadInfo(
+                    tid=tid,
+                    title=title,
+                    author=author,
+                    author_uid=author_uid,
+                    reply_count=reply_count,
+                    last_post_at=last_post,
+                    stid=stid,
+                    url=f"{self.base_url}/read.php?tid={tid}",
+                )
+            )
+        return result
 
+    def get_thread_list_pages(self, stid: Optional[str] = None) -> int:
+        """板块列表总页数。"""
+        stid = str(stid or config.nga.stid)
+        url = f"{self.base_url}/thread.php?stid={stid}"
+        text = self._request(url)
+        pages = self._extract_page_count(text)
+        return max(1, pages)
 
-def filter_posts_by_hours(posts: List[NGAPost], max_hours: int) -> List[NGAPost]:
-    """
-    按时间过滤帖子，只保留近 max_hours 内的回复
-    
-    Args:
-        posts: 帖子列表
-        max_hours: 最大小时数，0 表示不过滤
-        
-    Returns:
-        过滤后的帖子列表
-    """
-    if max_hours <= 0:
+    # ---------------- 帖子 ----------------
+    def get_total_pages(self, tid: str) -> int:
+        """主题帖总页数。"""
+        tid = str(tid)
+        if tid in self._page_cache:
+            return self._page_cache[tid]
+        url = f"{self.base_url}/read.php?tid={tid}"
+        text = self._request(url)
+        pages = self._extract_page_count(text)
+        self._page_cache[tid] = pages
+        return pages
+
+    @staticmethod
+    def _extract_page_count(text: str) -> int:
+        """从 HTML/JSON 中提取最大页码。"""
+        if not text:
+            return 1
+        # __PAGE = {0:1, 1:12, 2:1, 3:20}
+        m = re.search(r"__PAGE\s*=\s*\{([^}]*)\}", text)
+        if m:
+            body = m.group(1)
+            pairs = dict(re.findall(r"(\d+)\s*:\s*(\d+)", body))
+            if "1" in pairs:
+                total = _safe_int(pairs["1"], 1)
+                if total > 0:
+                    return total
+            if pairs:
+                return max(_safe_int(v, 1) for v in pairs.values())
+        for pattern in (
+            r'"(?:total_page|totalpage|max_page|maxpage|pagecount)"\s*:\s*(\d+)',
+            r"下一页\((\d+)\)",
+            r"共\s*(\d+)\s*页",
+            r"page=(\d+)[^>]*>\s*(?:尾页|末页)",
+        ):
+            m = re.search(pattern, text)
+            if m:
+                pages = _safe_int(m.group(1), 1)
+                if pages > 0:
+                    return pages
+        # 兜底：页面里出现的最大 page 参数
+        pages_in_url = [int(p) for p in re.findall(r"[?&]page=(\d+)", text)]
+        return max(pages_in_url) if pages_in_url else 1
+
+    def get_thread(self, tid: str, page: int = 1) -> List[PostData]:
+        """获取单个主题帖的某一页。"""
+        tid = str(tid)
+        json_url = f"{self.base_url}/read.php?tid={tid}&page={page}&__output=11"
+        html_url = f"{self.base_url}/read.php?tid={tid}&page={page}"
+        text = self._request(json_url)
+
+        posts = self._parse_posts_json(text, tid)
+        if not posts:
+            # NGA 的 __output=11 响应在内容较长时会被服务端截断，回退完整 HTML
+            logger.debug(f"JSON 解析为空，回退 HTML tid={tid} page={page}")
+            html = self._request(html_url)
+            posts = self._parse_posts_html(html, tid)
+            if not posts:
+                text = html
+        if not posts:
+            if page == 1:
+                self._dump(text, f"thread_{tid}_{page}")
+                raise NGAParseError(
+                    f"帖子 {tid} 第 {page} 页解析失败（可能已删除/权限不足/结构变化）。"
+                    "原始响应已保存到 logs/。"
+                )
+            logger.warning(f"帖子 {tid} 第 {page} 页无内容（可能超过总页数）")
+            return []
+
+        for post in posts:
+            post.tid = tid
+            # 只有主楼（NGA lou=0）算主楼；其它页不可能是主楼
+            if page != 1:
+                post.is_main_post = False
+        if page == 1 and posts and not any(p.is_main_post for p in posts):
+            # HTML 兜底：拿不到 lou 时，把本页第一条当作主楼
+            posts[0].is_main_post = True
+        posts.sort(key=lambda p: (p.floor if p.floor else 0, p.post_id))
         return posts
 
-    from datetime import timezone
-    now = datetime.now(timezone.utc)
-    cutoff = now.timestamp() - max_hours * 3600
-    
-    filtered = []
-    for post in posts:
-        if post.timestamp is None or post.timestamp.timestamp() >= cutoff:
-            filtered.append(post)
+    def _parse_posts_json(self, text: str, tid: str) -> List[PostData]:
+        data = self._load_json(text)
+        if not data:
+            return []
+        rows = self._json_table(data, prefer="__R")
+        if not rows:
+            return []
 
-    return filtered
+        # 用户名映射 __U / users
+        # 线上格式：{"data": {"__R": [...], "__U": {...}}}
+        # 旧/测试格式：{"__R": {"__T": {...}, "__U": {...}}}
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            root = inner
+        elif isinstance(data.get("__R"), dict):
+            root = data["__R"]
+        else:
+            root = data
+        user_map: Dict[str, str] = {}
+        raw_users = root.get("__U") or root.get("users") or {}
+        if isinstance(raw_users, dict):
+            for uid, name in raw_users.items():
+                if isinstance(name, dict):
+                    name = name.get("username") or name.get("name") or ""
+                user_map[str(uid)] = str(name)
+
+        posts: List[PostData] = []
+        seen = set()
+        for key, row in rows:
+            floor = _safe_int(self._row_value(row, ("lou", "floor", "postfloor", "index")))
+            pid = self._row_value(row, ("pid", "postid", "post_id", "id"))
+            content = self._row_value(row, ("content", "post_content", "body", "message", "text"))
+            if pid is None and str(key).isdigit():
+                pid = key
+            if content is None:
+                continue
+            content_text = _strip_bbcode(str(content))
+            if not content_text:
+                continue
+            pid_str = str(pid) if pid is not None else ""
+            # NGA 主楼的 pid 固定为 0，必须用 tid+floor 兜底，否则跨帖主键冲突
+            if pid_str in {"", "0", "None"}:
+                pid_str = f"{tid}_{floor}"
+            if pid_str in seen:
+                continue
+
+            author_uid = str(
+                self._row_value(row, ("authorid", "uid", "author_id", "userid", "posterid")) or ""
+            )
+            author = str(
+                self._row_value(row, ("username", "author", "authorname", "poster", "nickname")) or ""
+            )
+            if not author and author_uid:
+                author = user_map.get(author_uid, f"uid-{author_uid}")
+            if not author:
+                author = f"uid-{author_uid}" if author_uid else "匿名"
+
+            timestamp = _parse_datetime(
+                self._row_value(row, ("postdate", "post_date", "timestamp", "dateline", "date"))
+            )
+            likes = _safe_int(self._row_value(row, ("score", "likes", "like", "post_like")))
+
+            seen.add(pid_str)
+            posts.append(
+                PostData(
+                    post_id=pid_str,
+                    tid=str(tid),
+                    floor=floor,
+                    author=author,
+                    author_uid=author_uid,
+                    content=content_text,
+                    timestamp=timestamp,
+                    is_main_post=(floor == 0),
+                    likes=likes,
+                )
+            )
+        return posts
+
+    @staticmethod
+    def _html_user_map(html: str) -> Dict[str, str]:
+        """从 HTML 内嵌的 commonui.userInfo.setAll({...}) 提取 uid -> 用户名。"""
+        match = re.search(r"commonui\.userInfo\.setAll\(\s*(\{.*?\})\s*\)", html, re.DOTALL)
+        if not match:
+            return {}
+        try:
+            data = json.loads(match.group(1))
+        except (ValueError, TypeError):
+            return {}
+        users: Dict[str, str] = {}
+        if isinstance(data, dict):
+            for uid, info in data.items():
+                if isinstance(info, dict):
+                    name = info.get("username") or info.get("nickname") or ""
+                else:
+                    name = info
+                if name:
+                    users[str(uid)] = str(name)
+        return users
+
+    def _parse_posts_html(self, text: str, tid: str) -> List[PostData]:
+        """解析 NGA 线上 HTML 楼层。
+
+        实测结构（2026-12）::
+
+            <table class="forumbox postbox">
+              <tr class="postrow row2" id="post1strow0">
+                <td class="c1"><a class="author b" href="...uid=123"></a></td>
+                <td class="c2">
+                  <a id="pid890591425Anchor"></a><a name="l1"></a>
+                  <span id="postdate0">2026-12-11 14:32</span>
+                  <p class="postcontent ubbcode" id="postcontent0">...</p>
+                </td>
+              </tr>
+            </table>
+
+        用户名由 JS 渲染，需从 ``commonui.userInfo.setAll`` 读取。
+        """
+        soup = BeautifulSoup(text, "html.parser")
+        boxes = soup.select("table.postbox")
+        if not boxes:
+            boxes = soup.select("div.postbox")
+        user_map = self._html_user_map(text)
+
+        posts: List[PostData] = []
+        seen = set()
+        for index, box in enumerate(boxes):
+            try:
+                content_elem = box.select_one(".postcontent") or box.select_one(".c2")
+                content_text = _strip_bbcode(content_elem.get_text("\n", strip=True)) if content_elem else ""
+                if len(content_text) < 2:
+                    continue
+
+                # pid：<a id="pid890591425Anchor">；主楼为 pid0
+                pid = ""
+                pid_anchor = box.select_one('a[id^="pid"]')
+                if pid_anchor:
+                    pid_match = re.search(r"pid(\d+)", pid_anchor.get("id") or "")
+                    if pid_match:
+                        pid = pid_match.group(1)
+
+                # 楼层：<a name="l0"> / l1 / l2 ...
+                floor = 0
+                floor_anchor = box.select_one('a[name^="l"]')
+                if floor_anchor:
+                    floor_match = re.match(r"l(\d+)$", floor_anchor.get("name") or "")
+                    if floor_match:
+                        floor = int(floor_match.group(1))
+
+                if not floor_anchor:
+                    # 旧模板没有 <a name="lN">，退回 #N 或首页第一条
+                    floor_match = re.search(r"#\s*(\d+)", box.get_text(" ", strip=True))
+                    if floor_match:
+                        floor = int(floor_match.group(1))
+                    elif index == 0:
+                        floor = 1
+
+                if not pid or pid == "0":
+                    pid = f"{tid}_{floor}"
+                if pid in seen:
+                    continue
+                seen.add(pid)
+
+                # 作者：href 里的 uid + 内嵌用户名映射
+                author_uid = ""
+                author = ""
+                author_elem = box.select_one("a.author, a[href*=uid]")
+                if author_elem:
+                    uid_match = re.search(r"uid=(\d+)", author_elem.get("href") or "")
+                    if uid_match:
+                        author_uid = uid_match.group(1)
+                    author = (
+                        author_elem.get_text(" ", strip=True)
+                        or author_elem.get("title")
+                        or ""
+                    )
+                if not author:
+                    author = user_map.get(author_uid) or (f"用户{author_uid}" if author_uid else "匿名")
+
+                # 时间：<span id="postdate0">
+                timestamp = None
+                time_elem = box.select_one('[id^="postdate"]')
+                if time_elem:
+                    timestamp = _parse_datetime(time_elem.get_text(" ", strip=True))
+                if timestamp is None:
+                    time_match = re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?", box.get_text(" ", strip=True))
+                    if time_match:
+                        timestamp = _parse_datetime(time_match.group(0))
+
+                subject = ""
+                subject_elem = box.select_one('[id^="postsubject"]')
+                if subject_elem:
+                    subject = _clean_title(subject_elem.get_text(" ", strip=True))
+
+                posts.append(
+                    PostData(
+                        post_id=pid,
+                        tid=str(tid),
+                        floor=floor,
+                        author=author or "匿名",
+                        author_uid=author_uid,
+                        content=content_text,
+                        timestamp=timestamp,
+                        is_main_post=(floor == 0) or (index == 0 and floor <= 1),
+                    )
+                )
+            except Exception as exc:  # 单楼层失败不影响整页
+                logger.warning(f"解析楼层失败 tid={tid}: {exc}")
+                continue
+        return posts
+
+    # ---------------- 批量抓取 ----------------
+    def get_full_thread(
+        self,
+        tid: str,
+        max_pages: Optional[int] = None,
+        max_hours: int = 0,
+        include_main_post: bool = True,
+    ) -> List[PostData]:
+        """抓取主题帖，优先最近页；必要时补抓第 1 页主楼。"""
+        tid = str(tid)
+        total_pages = self.get_total_pages(tid)
+        if max_pages and max_pages > 0:
+            start_page = max(1, total_pages - max_pages + 1)
+        else:
+            start_page = 1
+
+        cutoff = None
+        if max_hours and max_hours > 0:
+            cutoff = datetime.now() - timedelta(hours=max_hours)
+
+        collected: Dict[str, PostData] = {}
+        crawled_pages: List[int] = []
+        pages = list(range(total_pages, start_page - 1, -1))
+        for page in pages:
+            try:
+                posts = self.get_thread(tid, page)
+            except NGAParseError as exc:
+                logger.warning(f"跳过第 {page} 页：{exc}")
+                continue
+            crawled_pages.append(page)
+            for post in posts:
+                collected[post.post_id] = post
+
+            # 整页都早于 cutoff 时停止（缺时间戳时保守继续）
+            stamped = [p.timestamp for p in posts if p.timestamp]
+            if cutoff and stamped and max(stamped) < cutoff:
+                logger.info(f"帖子 {tid} 第 {page} 页全部早于 {max_hours}h，停止回溯")
+                break
+
+        # 主楼单独补抓（最近页或提前停止时可能不含 OP）
+        if include_main_post and 1 not in crawled_pages:
+            try:
+                for post in self.get_thread(tid, 1):
+                    if post.is_main_post:
+                        collected.setdefault(post.post_id, post)
+            except NGAError as exc:
+                logger.warning(f"补抓主楼失败 tid={tid}: {exc}")
+
+        posts = list(collected.values())
+        if cutoff:
+            # 主楼同样受时间窗约束：长帖的 OP 可能是几个月前，不能计入当日情绪
+            posts = [
+                p for p in posts
+                if p.timestamp is None or p.timestamp >= cutoff
+            ]
+        posts.sort(key=lambda p: (p.timestamp or datetime.min, p.floor or 0, p.post_id))
+        return posts
+
+    def fetch_board(
+        self,
+        stid: Optional[str] = None,
+        list_pages: int = 1,
+        max_threads: Optional[int] = None,
+        thread_pages: int = 3,
+        max_hours: int = 0,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Tuple[List[ThreadInfo], List[PostData]]:
+        """抓取板块：主题列表 + 每个主题帖的楼层。"""
+        stid = str(stid or config.nga.stid)
+        threads: List[ThreadInfo] = []
+        seen = set()
+        for page in range(1, max(1, list_pages) + 1):
+            try:
+                page_threads = self.get_thread_list(stid, page)
+            except NGAParseError as exc:
+                logger.warning(f"板块第 {page} 页解析失败：{exc}")
+                break
+            for thread in page_threads:
+                if thread.tid not in seen:
+                    seen.add(thread.tid)
+                    threads.append(thread)
+            if len(page_threads) == 0:
+                break
+
+        threads.sort(key=lambda t: t.last_post_at or datetime.min, reverse=True)
+
+        if max_hours and max_hours > 0:
+            cutoff = datetime.now() - timedelta(hours=max_hours)
+            filtered = [t for t in threads if t.last_post_at is None or t.last_post_at >= cutoff]
+            # 列表页没有时间时不要全部丢掉
+            threads = filtered or threads
+
+        if max_threads and max_threads > 0:
+            threads = threads[:max_threads]
+
+        all_posts: List[PostData] = []
+        total = len(threads)
+        for index, thread in enumerate(threads, 1):
+            if progress:
+                progress(index, total, thread.title)
+            try:
+                posts = self.get_full_thread(
+                    thread.tid, max_pages=thread_pages, max_hours=max_hours
+                )
+            except NGAAuthError:
+                raise
+            except NGAError as exc:
+                logger.warning(f"抓取主题帖 {thread.tid} 失败：{exc}")
+                continue
+            for post in posts:
+                post.tid = thread.tid
+            all_posts.extend(posts)
+        return threads, all_posts
+
+    # ---------------- 调试 ----------------
+    def _dump(self, text: str, tag: str) -> Optional[Path]:
+        """保存无法解析的响应，最多 3 份，避免刷盘。"""
+        if self._dump_count >= 3:
+            return None
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            path = LOG_DIR / f"nga_dump_{tag}_{datetime.now():%Y%m%d_%H%M%S}.html"
+            path.write_text(text or "", encoding="utf-8", errors="replace")
+            self._dump_count += 1
+            logger.info(f"原始响应已保存：{path}")
+            return path
+        except OSError as exc:  # pragma: no cover
+            logger.warning(f"保存原始响应失败：{exc}")
+            return None
+
+
+# ============================================================
+# 旧接口兼容
+# ============================================================
+def filter_posts_by_hours(posts: List[PostData], max_hours: int) -> List[PostData]:
+    """只保留最近 max_hours 内的帖子；时间戳缺失的保留。"""
+    if max_hours <= 0:
+        return posts
+    cutoff = datetime.now() - timedelta(hours=max_hours)
+    return [p for p in posts if p.timestamp is None or p.timestamp >= cutoff]
