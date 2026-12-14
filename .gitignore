@@ -27,6 +27,9 @@ venv/
 env/
 ENV/
 
+# local tools (may contain tokens)
+.tools/
+
 # IDE
 .vscode/
 .idea/
