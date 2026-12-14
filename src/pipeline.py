@@ -6,6 +6,8 @@ CLI、Web、定时任务都调用这里，保证同一套口径：
 """
 from __future__ import annotations
 
+import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,6 +24,13 @@ from src.store.repository import Repository
 from src.utils.logger import logger
 
 ProgressFn = Callable[[str, int, int, str], None]
+
+# 内容噪声控制：
+#   * AI 复盘/助手生成的长文不是散户情绪，直接跳过；
+#   * 一帖列出十几只股票的「复盘/荐股清单」不作为个股共识证据；
+#   * 完全相同的长文（跨主题搬运）只算一次。
+_AI_NOISE_PREFIXES = ("我是AI助手", "AI助手小芸", "以下是AI", "本文由AI", "免责声明：本文由AI")
+_MAX_STOCKS_PER_POST = 8
 
 
 @dataclass
@@ -57,15 +66,33 @@ def build_analyses(
     catalog: StockCatalog,
     progress: ProgressFn = _noop_progress,
 ) -> List[PostAnalysis]:
-    """逐帖做情感与股票识别。"""
+    """逐帖做情感与股票识别（含 AI 复盘/列表帖/重复长文过滤）。"""
     analyses: List[PostAnalysis] = []
     total = len(posts)
+    seen_fingerprints: set[str] = set()
+    skipped_ai = skipped_dup = list_posts = 0
     for index, post in enumerate(posts, 1):
         content = (post.content or "").strip()
         if not content:
             continue
+        if content.startswith(_AI_NOISE_PREFIXES):
+            skipped_ai += 1
+            continue
+        if len(content) >= 100:
+            # 按前 800 字判重：同一篇复盘被搬到多个主题、只改结尾时也能拦住
+            normalized = re.sub(r"\s+", "", content)[:800]
+            fingerprint = hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+            if fingerprint in seen_fingerprints:
+                skipped_dup += 1
+                continue
+            seen_fingerprints.add(fingerprint)
+
         sentiment = engine.analyze(content)
         matches = catalog.match(content)
+        if len(matches) > _MAX_STOCKS_PER_POST:
+            # 复盘清单：保留宏观情绪，但不把几十只股票都当成“被推荐”
+            matches = []
+            list_posts += 1
         mentions = {m.code: m.count for m in matches}
         names = {m.code: m.name for m in matches}
         analyses.append(
@@ -79,6 +106,11 @@ def build_analyses(
         )
         if total >= 200 and (index % 50 == 0 or index == total):
             progress("analyze", index, total, "情感 + 股票识别")
+    if skipped_ai or skipped_dup or list_posts:
+        logger.info(
+            f"过滤：AI复盘 {skipped_ai} 帖 / 重复长文 {skipped_dup} 帖 / "
+            f"列表帖 {list_posts} 帖（仅计情绪，不计个股）"
+        )
     return analyses
 
 
@@ -118,7 +150,7 @@ def analyze_posts(
     report.stocks = report.stocks[: max(1, int(config.analysis.top_stocks_limit) * 3)]
     report.signals = generate_signals(
         report,
-        min_posts=max(3, options.min_post_count + 1),
+        min_posts=max(5, options.min_post_count + 1),
         top_n=config.analysis.top_signals_limit,
     )
 

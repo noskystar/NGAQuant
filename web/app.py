@@ -571,7 +571,7 @@ def _aggregate(cfg: dict, threads: Sequence[ThreadInfo], analyses: List[PostAnal
         cfg["stid"], analyses, threads=list(threads), generated_at=datetime.now()
     )
     report.signals = list(
-        mods["generate_signals"](report, min_posts=cfg["min_posts"], top_n=15) or []
+        mods["generate_signals"](report, min_posts=max(5, cfg["min_posts"]), top_n=15) or []
     )
     if not getattr(report, "threads", None):
         report.threads = list(threads)
@@ -738,12 +738,18 @@ def _render_sidebar() -> dict:
         )
         st.subheader("⚙️ 分析参数")
         list_pages = st.slider("列表页数", 1, 5, 2, help="每页约 20 个主题帖。")
-        max_pages = st.slider("每帖最大页数", 1, 10, 3)
+        max_pages = st.slider(
+            "每帖最大页数（0=自动）", 0, 20, 0,
+            help="0=从最后一页倒序翻到时间窗边界（安全上限15页）；调大覆盖更早回复。",
+        )
         max_hours = st.selectbox(
             "时间范围", [0, 24, 72, 168], index=2,
             format_func=lambda h: "全部" if h == 0 else f"近 {h} 小时",
         )
-        min_posts = st.slider("最少提及帖数", 1, 5, 3, help="生成信号所需的最少提及帖数。")
+        min_posts = st.slider(
+            "最少提及帖数", 3, 10, 5,
+            help="同时用于个股榜过滤与信号门槛；提高可降低低样本噪声。",
+        )
         use_llm = st.toggle(
             "启用 LLM 增强", value=False,
             help="默认关闭。开启需要 MINIMAX_API_KEY，失败会自动回退词典引擎。",

@@ -181,23 +181,25 @@ read.php?tid=...&page=N&__output=11
 - HTML 里的用户名由 JS 渲染，需从 `commonui.userInfo.setAll({...})` 提取 uid → username。
 - 主楼同样受 `max_hours` 时间窗约束：长帖 OP 可能是几个月前，计入会污染当日情绪。
 - 个股榜默认 `min_post_count=2`（至少 2 帖），避免单帖 +1.00 的噪声排在多帖标的前面。
+- 板块主题按 `lastpost`（最后回复）倒序取「最新活跃帖」；进入主题后从**最后一页**倒序翻，
+  `thread_pages=0` 表示一直翻到整页早于时间窗，安全上限 15 页；显式 `>0` 才是硬页数上限。
 
 ## 6. 实现状态（v2 已落地）
 
 | 模块 | 文件 | 测试 |
 |---|---|---|
 | 契约 | `src/contracts.py` | 被下游测试覆盖 |
-| 爬虫 | `src/crawler/nga_client.py` | `tests/test_crawler.py`（28） |
+| 爬虫 | `src/crawler/nga_client.py` | `tests/test_crawler.py`（31） |
 | 情感 | `src/analyzer/lexicon.py`、`sentiment.py` | `test_lexicon.py`、`test_sentiment_engine.py`（49） |
 | 股票 | `src/analyzer/stock_catalog.py`、`stock_extractor.py` | 3 个测试文件（41） |
 | 聚合/信号 | `src/analyzer/aggregator.py`、`signals.py` | `test_aggregator.py`、`test_signals.py`（33） |
 | 存储 | `src/store/models.py`、`repository.py` | `test_repository.py`（9） |
-| 流水线 | `src/pipeline.py` | `test_pipeline.py`（5） |
+| 流水线 | `src/pipeline.py` | `test_pipeline.py`（8） |
 | 报告 | `src/report/renderer.py` | `test_report.py`（7） |
 | Web | `web/app.py` | Streamlit `AppTest` 无头验证 |
 | CLI | `cli.py` + `src/demo.py` | `test_functional.py` 自检 |
 
-合计 184 个 pytest 用例 + 18 项自检；`python cli.py demo` 可在无 Cookie 情况下生成完整报告。
+合计 190 个 pytest 用例 + 18 项自检；`python cli.py demo` 可在无 Cookie 情况下生成完整报告。
 
 ## 7. 免责声明
 

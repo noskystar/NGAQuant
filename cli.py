@@ -575,7 +575,8 @@ def _add_analysis_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--tid", default="", help="只分析单个主题帖（可选）")
     parser.add_argument("--cookie", default="", help="NGA Cookie（也可用 NGA_COOKIE / data/nga_cookie.txt）")
     parser.add_argument("--list-pages", type=int, default=config.nga.list_pages, help="板块列表抓取页数")
-    parser.add_argument("--thread-pages", type=int, default=config.nga.thread_pages, help="每个主题帖抓取页数（从最新页回溯）")
+    parser.add_argument("--thread-pages", type=int, default=config.nga.thread_pages,
+                        help="每个主题帖倒序抓取页数；0=一直翻到时间窗边界（安全上限15页）")
     parser.add_argument("--max-threads", type=int, default=config.nga.max_threads, help="最多分析主题帖数")
     parser.add_argument("--hours", type=int, default=config.analysis.max_hours, help="只分析最近 N 小时（0=不限）")
     parser.add_argument("--max-posts", type=int, default=6000, help="最多分析楼层数")

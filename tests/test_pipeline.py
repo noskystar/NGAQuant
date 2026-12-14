@@ -129,3 +129,39 @@ def test_run_analysis_auth_failure(monkeypatch):
     monkeypatch.setattr(pipeline, "NGACrawler", AuthFailCrawler)
     with pytest.raises(pipeline.NGAError):
         run_analysis(AnalysisOptions(stid="47206901", save=False), repo=Repository(":memory:"))
+
+
+def test_ai_recap_post_is_skipped():
+    from src.analyzer.sentiment import SentimentEngine
+    from src.analyzer.stock_catalog import StockCatalog
+
+    posts = [
+        _post("ai1", "100", 5, "我是AI助手小芸，以下是2026年12月11日复盘：600519 300750 000001 002594 看好。"),
+        _post("ai2", "100", 6, "正常散户：宁德时代 300750 今天很强，继续拿。"),
+    ]
+    analyses = build_analyses(posts, SentimentEngine(), StockCatalog.load())
+    assert len(analyses) == 1
+    assert analyses[0].post.post_id == "ai2"
+
+
+def test_list_post_not_attributed_to_stocks():
+    from src.analyzer.sentiment import SentimentEngine
+    from src.analyzer.stock_catalog import StockCatalog
+
+    text = "复盘清单：" + " ".join([
+        "600519", "300750", "000001", "002594", "601318", "600036",
+        "601988", "000858", "002304", "600900", "000333", "600887",
+    ])
+    analyses = build_analyses([_post("list1", "100", 7, text)], SentimentEngine(), StockCatalog.load())
+    assert len(analyses) == 1
+    assert analyses[0].stocks == []
+
+
+def test_duplicate_long_post_deduped():
+    from src.analyzer.sentiment import SentimentEngine
+    from src.analyzer.stock_catalog import StockCatalog
+
+    text = "周末复盘：" + "看好内需和国产替代，注意控制仓位。" * 10 + " 600519 300750"
+    posts = [_post("dup1", "100", 8, text), _post("dup2", "101", 9, text)]
+    analyses = build_analyses(posts, SentimentEngine(), StockCatalog.load())
+    assert len(analyses) == 1

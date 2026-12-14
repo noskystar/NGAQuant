@@ -63,7 +63,7 @@ class NGAConfig:
     request_delay: float = 2.0
     timeout: int = 30
     list_pages: int = 1          # 板块列表默认翻页数
-    thread_pages: int = 3        # 每个主题帖默认抓取页数
+    thread_pages: int = 0        # 0=从最后一页倒序到时间窗（安全上限15页）
     max_threads: int = 30        # 单轮最多分析主题帖数
     user_agent: str = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -167,7 +167,7 @@ class ConfigManager:
             request_delay=float(raw.get("request_delay", 2.0)),
             timeout=int(raw.get("timeout", 30)),
             list_pages=int(raw.get("list_pages", 1)),
-            thread_pages=int(raw.get("thread_pages", 3)),
+            thread_pages=int(raw.get("thread_pages", 0)),
             max_threads=int(raw.get("max_threads", 30)),
             user_agent=raw.get("user_agent") or NGAConfig.user_agent,
         )

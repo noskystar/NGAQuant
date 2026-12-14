@@ -232,6 +232,53 @@ class TestFullThread:
         assert all(p.timestamp is None or p.timestamp >= now - timedelta(hours=24) for p in posts)
         assert not any(p.is_main_post for p in posts)
 
+    def test_auto_mode_crawls_until_cutoff(self, crawler, monkeypatch):
+        """max_pages=0 时从最后一页倒序，遇到整页超时就停。"""
+        monkeypatch.setattr(crawler, "get_total_pages", lambda tid: 10)
+        now = datetime.now()
+        called = []
+
+        def fake_get_thread(tid, page):
+            called.append(page)
+            return [_post(page, now if page == 10 else now - timedelta(hours=100))]
+
+        monkeypatch.setattr(crawler, "get_thread", fake_get_thread)
+        posts = crawler.get_full_thread("1", max_pages=0, max_hours=24, include_main_post=False)
+        assert called == [10, 9]
+        assert len(posts) == 1
+
+    def test_auto_mode_includes_all_pages_within_window(self, crawler, monkeypatch):
+        """4 页都在 72h 内时，应把第 1 页回复也拉到，而不是只拉最近 3 页。"""
+        monkeypatch.setattr(crawler, "get_total_pages", lambda tid: 4)
+        now = datetime.now()
+        called = []
+
+        def fake_get_thread(tid, page):
+            called.append(page)
+            return [_post(page, now)]
+
+        monkeypatch.setattr(crawler, "get_thread", fake_get_thread)
+        posts = crawler.get_full_thread("1", max_pages=0, max_hours=72, include_main_post=False)
+        assert called == [4, 3, 2, 1]
+        assert len(posts) == 4
+
+    def test_auto_mode_respects_hard_limit(self, crawler, monkeypatch):
+        """无时间边界时用 hard_page_limit 兜底，避免无限翻页。"""
+        monkeypatch.setattr(crawler, "get_total_pages", lambda tid: 100)
+        now = datetime.now()
+        called = []
+
+        def fake_get_thread(tid, page):
+            called.append(page)
+            return [_post(page, now)]
+
+        monkeypatch.setattr(crawler, "get_thread", fake_get_thread)
+        posts = crawler.get_full_thread(
+            "1", max_pages=0, max_hours=72, include_main_post=False, hard_page_limit=3
+        )
+        assert called == [100, 99, 98]
+        assert len(posts) == 3
+
     def test_none_timestamp_kept(self, crawler, monkeypatch):
         monkeypatch.setattr(crawler, "get_total_pages", lambda tid: 1)
         post = _post(1, None)

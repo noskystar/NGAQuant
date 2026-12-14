@@ -931,13 +931,23 @@ class NGACrawler:
         max_pages: Optional[int] = None,
         max_hours: int = 0,
         include_main_post: bool = True,
+        hard_page_limit: int = 15,
     ) -> List[PostData]:
-        """抓取主题帖，优先最近页；必要时补抓第 1 页主楼。"""
+        """从最新一页倒序抓取主题帖。
+
+        ``max_pages``：
+            * >0：只抓最近 N 页（硬上限，尊重调用方）；
+            * 0 / None：从最后一页一直往前翻，直到整页早于 ``max_hours`` 边界，
+              并用 ``hard_page_limit`` 兜底，避免超大热帖无限翻页。
+        """
         tid = str(tid)
         total_pages = self.get_total_pages(tid)
-        if max_pages and max_pages > 0:
-            start_page = max(1, total_pages - max_pages + 1)
+        requested = int(max_pages or 0)
+        if requested > 0:
+            page_cap = requested
+            start_page = max(1, total_pages - requested + 1)
         else:
+            page_cap = max(1, int(hard_page_limit))
             start_page = 1
 
         cutoff = None
@@ -947,7 +957,9 @@ class NGACrawler:
         collected: Dict[str, PostData] = {}
         crawled_pages: List[int] = []
         pages = list(range(total_pages, start_page - 1, -1))
-        for page in pages:
+        for offset, page in enumerate(pages):
+            if offset >= page_cap:
+                break
             try:
                 posts = self.get_thread(tid, page)
             except NGAParseError as exc:
